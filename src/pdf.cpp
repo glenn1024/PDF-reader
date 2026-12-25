@@ -113,7 +113,7 @@ void PdfDoc::readOutline() {
             if (inGroup) groupIndex_ = topIndex;
             topIndex++;
         }
-        if (!inGroup) outline_.push_back({title, f.depth, page, hasX ? x : NAN, hasY ? y : NAN});
+        if (!inGroup) outline_.push_back({title, f.depth, page, hasX ? x : NAN, hasY ? y : NAN, FPDFBookmark_GetCount(f.item) > 0});
         else if (f.depth == 1 && page >= 0 && bookmarkAt(page) < 0) bookmarks_.push_back({page, title});
 
         if (FPDF_BOOKMARK next = FPDFBookmark_GetNextSibling(doc_, f.item)) stack.push_back({next, f.depth});

@@ -32,6 +32,7 @@ struct OutlineItem {
     int depth;
     int page;     // -1 表示沒有可前往的頁面
     float x, y;   // 頁面座標;沒有指定時為 NAN
+    bool open;    // PDF 指定預設展開
 };
 
 class PdfDoc {

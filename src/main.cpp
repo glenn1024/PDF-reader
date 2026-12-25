@@ -50,7 +50,7 @@ struct Button {
 static struct App {
     HINSTANCE inst;
     HWND main, view, tree;
-    HFONT font = nullptr;
+    HFONT font = nullptr, bold = nullptr;
     int dpi = 96;
 
     std::unique_ptr<PdfDoc> doc;
@@ -77,6 +77,9 @@ static struct App {
     bool sidebar = false, resizing = false;
     int sideWidth = 240;  // 以 96 DPI 為準
     HTREEITEM treeMarks = nullptr;
+    std::vector<HTREEITEM> treeItems;  // 與 outline() 的索引對應
+    HTREEITEM treeCurrent = nullptr;   // 目前讀到的章節
+    int pinned = -1, pinnedY = 0;      // 剛從目錄點選的項目;捲動後失效
 } g;
 
 static int S(int v) { return MulDiv(v, g.dpi, 96); }
@@ -125,6 +128,8 @@ static void updateTitle() {
     refreshToolbar();
 }
 
+static void markCurrentChapter();
+
 static void applyScroll() {
     SIZE v = viewSize();
     g.sx = max(0, min(g.sx, g.contentW - (int)v.cx));
@@ -140,6 +145,7 @@ static void applyScroll() {
     SetScrollInfo(g.view, SB_HORZ, &si, TRUE);
     InvalidateRect(g.view, nullptr, FALSE);
     refreshToolbar();
+    markCurrentChapter();
 }
 
 static void layout() {
@@ -566,6 +572,7 @@ static bool confirmDiscard() {
 
 // ---- 側邊欄:目錄與書籤 ----
 
+constexpr COLORREF kSideColor = RGB(247, 248, 250);
 constexpr LPARAM kNoTarget = -1;  // TreeView 項目資料:>= 0 為目錄索引,<= -2 為書籤(-2 - 索引)
 
 static HTREEITEM addNode(HTREEITEM parent, const std::wstring& text, LPARAM data) {
@@ -582,13 +589,8 @@ static void refreshBookmarks() {
     SendMessageW(g.tree, WM_SETREDRAW, FALSE, 0);
     while (HTREEITEM c = TreeView_GetChild(g.tree, g.treeMarks)) TreeView_DeleteItem(g.tree, c);
     auto& marks = g.doc->bookmarks();
-    std::wstring head = marks.empty() ? std::wstring(kBookmarkGroup) + L"(按 Ctrl+B 加入)" : kBookmarkGroup;
-    TVITEMW it{};
-    it.mask = TVIF_TEXT;
-    it.hItem = g.treeMarks;
-    it.pszText = &head[0];
-    SendMessageW(g.tree, TVM_SETITEMW, 0, (LPARAM)&it);
     for (size_t i = 0; i < marks.size(); i++) addNode(g.treeMarks, marks[i].title, -2 - (LPARAM)i);
+    if (marks.empty()) addNode(g.treeMarks, L"按 Ctrl+B 加入目前頁面", kNoTarget);
     TreeView_Expand(g.tree, g.treeMarks, TVE_EXPAND);
     SendMessageW(g.tree, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g.tree, nullptr, TRUE);
@@ -596,18 +598,66 @@ static void refreshBookmarks() {
 
 static void rebuildTree() {
     SendMessageW(g.tree, WM_SETREDRAW, FALSE, 0);
+    g.treeItems.clear();
+    g.treeCurrent = nullptr;
+    g.pinned = -1;
     TreeView_DeleteAllItems(g.tree);
     g.treeMarks = addNode(TVI_ROOT, kBookmarkGroup, kNoTarget);
     auto& items = g.doc->outline();
-    HTREEITEM root = addNode(TVI_ROOT, items.empty() ? L"這份 PDF 沒有目錄" : L"目錄", kNoTarget);
+    HTREEITEM root = addNode(TVI_ROOT, L"目錄", kNoTarget);
     std::vector<HTREEITEM> parents{root};
     for (size_t i = 0; i < items.size(); i++) {
         parents.resize(min((size_t)items[i].depth, parents.size() - 1) + 1);
         parents.push_back(addNode(parents.back(), items[i].title.empty() ? L"(未命名)" : items[i].title, (LPARAM)i));
+        g.treeItems.push_back(parents.back());
     }
+    if (items.empty()) addNode(root, L"這份 PDF 沒有目錄", kNoTarget);
+    for (size_t i = 0; i < items.size(); i++)
+        if (items[i].open) TreeView_Expand(g.tree, g.treeItems[i], TVE_EXPAND);
     TreeView_Expand(g.tree, root, TVE_EXPAND);
     SendMessageW(g.tree, WM_SETREDRAW, TRUE, 0);
     refreshBookmarks();
+    TreeView_EnsureVisible(g.tree, g.treeMarks);
+    markCurrentChapter();
+}
+
+static bool expanded(HTREEITEM h) { return TreeView_GetItemState(g.tree, h, TVIS_EXPANDED) & TVIS_EXPANDED; }
+
+// 標示目前讀到的章節;所屬上層收合時改標示看得見的那一層
+static void markCurrentChapter() {
+    if (!g.doc || !sidebarW() || g.treeItems.size() != g.doc->outline().size()) return;
+    int line = g.sy + viewSize().cy / 3, page = pageAtY(line), offset = line - g.top[page];  // 與頁碼顯示的判斷一致
+    auto& items = g.doc->outline();
+    int best = -1, bestY = 0;
+    for (int i = 0; i < (int)items.size(); i++) {
+        auto& it = items[i];
+        if (it.page < 0 || it.page > page) continue;
+        int x, y = 0;
+        if (it.page == page && !std::isnan(it.y)) {
+            FPDF_PageToDevice(g.doc->page(page), 0, 0, pageW(page), pageH(page), 0, std::isnan(it.x) ? 0 : it.x, it.y, &x, &y);
+            y = max(0, min(y, pageH(page)));
+            if (y > offset) continue;
+        }
+        bool better = best < 0 || it.page > items[best].page;
+        if (!better && it.page == items[best].page)  // 先前的頁取最後一節;本頁同位置則取較深的層級
+            better = page != it.page || y > bestY || (y == bestY && it.depth > items[best].depth);
+        if (better) {
+            best = i;
+            bestY = y;
+        }
+    }
+    if (g.pinned >= 0 && g.pinnedY == g.sy) best = g.pinned;
+    HTREEITEM h = best >= 0 ? g.treeItems[best] : nullptr;
+    for (HTREEITEM p = h; p && (p = TreeView_GetParent(g.tree, p));)
+        if (!expanded(p)) h = p;
+    if (h == g.treeCurrent) return;
+    g.treeCurrent = h;
+    InvalidateRect(g.tree, nullptr, FALSE);
+    POINT c;
+    RECT r;
+    GetCursorPos(&c);
+    GetWindowRect(g.tree, &r);
+    if (h && !PtInRect(&r, c)) TreeView_EnsureVisible(g.tree, h);  // 使用者正在瀏覽目錄時不要捲動
 }
 
 static LPARAM nodeData(HTREEITEM h) {
@@ -617,9 +667,88 @@ static LPARAM nodeData(HTREEITEM h) {
     return h && SendMessageW(g.tree, TVM_GETITEMW, 0, (LPARAM)&it) ? it.lParam : kNoTarget;
 }
 
+static int nodePage(LPARAM d) {
+    if (d >= 0 && d < (LPARAM)g.doc->outline().size()) return g.doc->outline()[d].page;
+    if (d <= -2 && -2 - d < (LPARAM)g.doc->bookmarks().size()) return g.doc->bookmarks()[-2 - d].page;
+    return -1;
+}
+
+static std::wstring nodeText(HTREEITEM h) {
+    wchar_t b[512] = L"";
+    TVITEMW it{};
+    it.mask = TVIF_TEXT;
+    it.hItem = h;
+    it.pszText = b;
+    it.cchTextMax = 512;
+    SendMessageW(g.tree, TVM_GETITEMW, 0, (LPARAM)&it);
+    return b;
+}
+
+// 自行繪製每一列:展開箭頭、標題(過長以…省略)、右側頁碼
+static void drawNode(const NMTVCUSTOMDRAW& cd) {
+    using namespace Gdiplus;
+    HTREEITEM h = (HTREEITEM)cd.nmcd.dwItemSpec;
+    HDC dc = cd.nmcd.hdc;
+    RECT row, label;
+    if (!TreeView_GetItemRect(g.tree, h, &row, FALSE) || !TreeView_GetItemRect(g.tree, h, &label, TRUE)) return;
+    LPARAM data = nodeData(h);
+    bool header = !TreeView_GetParent(g.tree, h), mark = data <= -2, hint = !header && data == kNoTarget;
+    bool current = h == g.treeCurrent && !header;
+    bool selected = (cd.nmcd.uItemState & CDIS_SELECTED) && GetFocus() == g.tree;
+    bool hot = (cd.nmcd.uItemState & CDIS_HOT) && !hint;
+    fill(dc, row, current ? RGB(222, 233, 252) : selected ? RGB(228, 231, 236) : hot ? RGB(236, 238, 242) : kSideColor);
+    Graphics gr(dc);
+    gr.SetSmoothingMode(SmoothingModeAntiAlias);
+    if (current) fill(dc, {row.left, row.top, row.left + S(3), row.bottom}, RGB(50, 110, 220));
+    if (header && h != g.treeMarks) fill(dc, {row.left + S(10), row.top, row.right - S(10), row.top + 1}, RGB(214, 217, 222));
+
+    REAL cx = (REAL)(label.left - S(10)), cy = (row.top + row.bottom) / 2.0f, u = g.dpi / 96.0f;
+    if (mark) {
+        PointF p[] = {{cx - 4 * u, cy - 6 * u}, {cx + 4 * u, cy - 6 * u}, {cx + 4 * u, cy + 6 * u}, {cx, cy + 3 * u}, {cx - 4 * u, cy + 6 * u}};
+        SolidBrush br(Gdiplus::Color(255, 220, 60, 60));
+        gr.FillPolygon(&br, p, 5);
+    } else if (!hint && TreeView_GetChild(g.tree, h)) {
+        PointF closed[] = {{cx - 2 * u, cy - 4 * u}, {cx + 2 * u, cy}, {cx - 2 * u, cy + 4 * u}};
+        PointF open[] = {{cx - 4 * u, cy - 2 * u}, {cx, cy + 2 * u}, {cx + 4 * u, cy - 2 * u}};
+        Pen pen(Gdiplus::Color(255, 120, 126, 138), 1.5f * u);
+        gr.DrawLines(&pen, expanded(h) ? open : closed, 3);
+    }
+    gr.Flush(FlushIntentionSync);
+
+    SetBkMode(dc, TRANSPARENT);
+    RECT text{label.left, row.top, row.right - S(10), row.bottom};
+    int page = nodePage(data);
+    if (page >= 0) {
+        std::wstring n = std::to_wstring(page + 1);
+        SelectObject(dc, g.font);
+        SIZE sz;
+        GetTextExtentPoint32W(dc, n.c_str(), (int)n.size(), &sz);
+        SetTextColor(dc, current ? RGB(50, 110, 220) : RGB(140, 145, 155));
+        DrawTextW(dc, n.c_str(), -1, &text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        text.right -= sz.cx + S(10);
+    }
+    SelectObject(dc, header || current ? g.bold : g.font);
+    SetTextColor(dc, current ? RGB(30, 80, 180) : header ? RGB(90, 96, 108) : hint ? RGB(150, 154, 163) : RGB(35, 38, 45));
+    if (text.right > text.left)
+        DrawTextW(dc, nodeText(h).c_str(), -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+static void styleTree() {
+    if (!g.tree) return;
+    SendMessageW(g.tree, WM_SETFONT, (WPARAM)g.font, FALSE);
+    TreeView_SetItemHeight(g.tree, S(28));
+    TreeView_SetIndent(g.tree, S(18));
+    InvalidateRect(g.tree, nullptr, TRUE);
+}
+
 static void followNode(HTREEITEM h) {
     LPARAM d = nodeData(h);
-    if (d >= 0 && d < (LPARAM)g.doc->outline().size()) goToItem(g.doc->outline()[d]);
+    if (d >= 0 && d < (LPARAM)g.doc->outline().size() && g.doc->outline()[d].page >= 0) {
+        goToItem(g.doc->outline()[d]);
+        g.pinned = (int)d;
+        g.pinnedY = g.sy;
+        markCurrentChapter();
+    }
     if (d <= -2 && -2 - d < (LPARAM)g.doc->bookmarks().size()) goToPage(g.doc->bookmarks()[-2 - d].page);
 }
 
@@ -670,6 +799,7 @@ static void layoutChildren() {
     MoveWindow(g.view, side, toolbarH(), max(0, (int)r.right - side), h, TRUE);
     RECT strip{max(0, side - splitterW()), toolbarH(), side, r.bottom};
     InvalidateRect(g.main, &strip, TRUE);
+    markCurrentChapter();
 }
 
 // 可用寬度改變後重新排版;「符合寬度」時一併調整縮放
@@ -1216,7 +1346,10 @@ static void setDpi(int dpi) {
     SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0, dpi);
     if (g.font) DeleteObject(g.font);
     g.font = CreateFontIndirectW(&nm.lfMessageFont);
-    if (g.tree) SendMessageW(g.tree, WM_SETFONT, (WPARAM)g.font, TRUE);
+    nm.lfMessageFont.lfWeight = FW_SEMIBOLD;
+    if (g.bold) DeleteObject(g.bold);
+    g.bold = CreateFontIndirectW(&nm.lfMessageFont);
+    styleTree();
     layoutToolbar();
     dropTiles();
 }
@@ -1230,9 +1363,11 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g.view = CreateWindowExW(0, L"PDFReaderView", nullptr, WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL, 0, 0, 0, 0, h,
                                  nullptr, g.inst, nullptr);
         g.tree = CreateWindowExW(0, WC_TREEVIEWW, nullptr, WS_CHILD | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS |
-                                 TVS_FULLROWSELECT | TVS_INFOTIP, 0, 0, 0, 0, h, nullptr, g.inst, nullptr);
+                                 TVS_FULLROWSELECT | TVS_INFOTIP | TVS_TRACKSELECT | TVS_NOHSCROLL, 0, 0, 0, 0, h, nullptr, g.inst, nullptr);
         SetWindowTheme(g.tree, L"Explorer", nullptr);
-        SendMessageW(g.tree, WM_SETFONT, (WPARAM)g.font, FALSE);
+        TreeView_SetExtendedStyle(g.tree, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
+        TreeView_SetBkColor(g.tree, kSideColor);
+        styleTree();
         return 0;
     case WM_SIZE:
         if (w == SIZE_MINIMIZED) return 0;
@@ -1258,6 +1393,22 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_NOTIFY: {
         auto* n = (NMHDR*)l;
         if (n->hwndFrom != g.tree || !g.doc) break;
+        if (n->code == NM_CUSTOMDRAW) {
+            auto* cd = (NMTVCUSTOMDRAW*)l;
+            if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (cd->nmcd.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+            drawNode(*cd);
+            return CDRF_SKIPDEFAULT;
+        }
+        if (n->code == TVN_GETINFOTIPW) {  // 標題被省略時可看到全文
+            auto* t = (NMTVGETINFOTIPW*)l;
+            if (t->lParam != kNoTarget) lstrcpynW(t->pszText, nodeText(t->hItem).c_str(), t->cchTextMax);
+            return 0;
+        }
+        if (n->code == TVN_ITEMEXPANDEDW) {
+            markCurrentChapter();
+            return 0;
+        }
         if (n->code == TVN_SELCHANGEDW) {
             auto* t = (NMTREEVIEWW*)l;
             if (t->action == TVC_BYMOUSE || t->action == TVC_BYKEYBOARD) followNode(t->itemNew.hItem);
@@ -1267,7 +1418,10 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             GetCursorPos(&ht.pt);
             ScreenToClient(g.tree, &ht.pt);
             HTREEITEM hit = TreeView_HitTest(g.tree, &ht);
-            if (hit && !(ht.flags & TVHT_ONITEMBUTTON) && hit == TreeView_GetSelection(g.tree)) followNode(hit);
+            if (hit && !(ht.flags & TVHT_ONITEMBUTTON)) {
+                if (!TreeView_GetParent(g.tree, hit)) TreeView_Expand(g.tree, hit, TVE_TOGGLE);  // 點區段標題可收合
+                else if (hit == TreeView_GetSelection(g.tree)) followNode(hit);
+            }
         }
         if (n->code == NM_RCLICK) {
             POINT p;
