@@ -8,6 +8,7 @@
 #include <shellapi.h>
 #include <wincrypt.h>
 #include <winhttp.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <functional>
@@ -18,10 +19,12 @@
 #define AUTH_URL DRIVE_TEST_BASE "/auth"
 #define TOKEN_URL DRIVE_TEST_BASE "/token"
 #define FILES_URL DRIVE_TEST_BASE "/files"
+#define UPLOAD_URL DRIVE_TEST_BASE "/upload"
 #else
 #define AUTH_URL "https://accounts.google.com/o/oauth2/v2/auth"
 #define TOKEN_URL "https://oauth2.googleapis.com/token"
 #define FILES_URL "https://www.googleapis.com/drive/v3/files"
+#define UPLOAD_URL "https://www.googleapis.com/upload/drive/v3/files"
 #endif
 
 namespace {
@@ -101,6 +104,33 @@ std::string sha256url(const std::string& s) {
     return base64url(h, sizeof h);
 }
 
+// Drive 以 MD5 標示檔案內容,用來判斷雲端版本是否被改過
+class Md5 {
+public:
+    Md5() {
+        if (BCryptOpenAlgorithmProvider(&alg_, BCRYPT_MD5_ALGORITHM, nullptr, 0) == 0)
+            BCryptCreateHash(alg_, &hash_, nullptr, 0, nullptr, 0, 0);
+    }
+    ~Md5() {
+        if (hash_) BCryptDestroyHash(hash_);
+        if (alg_) BCryptCloseAlgorithmProvider(alg_, 0);
+    }
+    Md5(const Md5&) = delete;
+    Md5& operator=(const Md5&) = delete;
+    void add(const char* d, DWORD n) { if (hash_) BCryptHashData(hash_, (PUCHAR)d, n, 0); }
+    std::string hex() {
+        unsigned char h[16] = {};
+        if (!hash_ || BCryptFinishHash(hash_, h, sizeof h, 0) != 0) return {};
+        std::string o;
+        for (unsigned char c : h) (o += "0123456789abcdef"[c >> 4]) += "0123456789abcdef"[c & 15];
+        return o;
+    }
+
+private:
+    BCRYPT_ALG_HANDLE alg_ = nullptr;
+    BCRYPT_HASH_HANDLE hash_ = nullptr;
+};
+
 // ---- 最小 JSON 解析器(只需物件、陣列、字串,其餘值以原文保存)----
 
 struct Json {
@@ -179,6 +209,7 @@ private:
 // ---- 設定:以 DPAPI 加密後存在登錄檔 ----
 
 const wchar_t* kKey = L"Software\\PDFReader";
+const wchar_t* kToken = L"RefreshTokenRW";  // 可讀寫權限的權杖;舊版唯讀權杖不沿用
 
 void saveSecret(const wchar_t* name, const std::string& value) {
     if (value.empty()) {
@@ -214,32 +245,57 @@ struct HInternet {
     operator HINTERNET() const { return h; }
 };
 
+struct Request {
+    std::string url, bearer;
+    const wchar_t* method = L"GET";
+    const wchar_t* type = nullptr;          // Content-Type
+    std::string body;
+    HANDLE file = INVALID_HANDLE_VALUE;     // 有效時以檔案內容作為本文
+    DWORD fileSize = 0;
+    std::function<void(DWORD)> sent;        // 已上傳的位元組數
+    std::string* location = nullptr;        // 接收 Location 標頭
+};
+
 // 回傳 HTTP 狀態碼;連線失敗或傳輸中斷回傳 0。只有 200 的內容才交給 sink。
-int http(const std::string& url, const std::string& bearer, const std::string* form, const Cancel& cancel, const Sink& sink) {
-    std::wstring u = widen(url);
+int http(const Request& q, const Cancel& cancel, const Sink& sink) {
+    std::wstring u = widen(q.url);
     URL_COMPONENTS c{sizeof c};
     c.dwHostNameLength = c.dwUrlPathLength = c.dwExtraInfoLength = (DWORD)-1;
     if (!WinHttpCrackUrl(u.c_str(), 0, 0, &c)) return 0;
     HInternet s{WinHttpOpen(L"PDFReader/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0)};
     if (!s) return 0;
-    WinHttpSetTimeouts(s, 15000, 15000, 30000, 30000);
+    bool upload = q.file != INVALID_HANDLE_VALUE;
+    WinHttpSetTimeouts(s, 15000, 15000, upload ? 120000 : 30000, upload ? 120000 : 30000);
     HInternet con{WinHttpConnect(s, std::wstring(c.lpszHostName, c.dwHostNameLength).c_str(), c.nPort, 0)};
     if (!con) return 0;
-    HInternet r{WinHttpOpenRequest(con, form ? L"POST" : L"GET", c.lpszUrlPath, nullptr, nullptr, nullptr,
+    HInternet r{WinHttpOpenRequest(con, q.method, c.lpszUrlPath, nullptr, nullptr, nullptr,
                                    c.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0)};
     if (!r) return 0;
     std::wstring h;
-    if (!bearer.empty()) h += L"Authorization: Bearer " + widen(bearer) + L"\r\n";
-    if (form) h += L"Content-Type: application/x-www-form-urlencoded\r\n";
-    DWORD len = form ? (DWORD)form->size() : 0;
+    if (!q.bearer.empty()) h += L"Authorization: Bearer " + widen(q.bearer) + L"\r\n";
+    if (q.type) h += std::wstring(L"Content-Type: ") + q.type + L"\r\n";
+    DWORD len = (DWORD)q.body.size();
     if (!WinHttpSendRequest(r, h.empty() ? nullptr : h.c_str(), h.empty() ? 0 : (DWORD)-1,
-                            form ? (void*)form->data() : nullptr, len, len, 0) ||
-        !WinHttpReceiveResponse(r, nullptr))
+                            len ? (void*)q.body.data() : nullptr, len, upload ? q.fileSize : len, 0))
         return 0;
+    std::vector<char> buf(64 * 1024);
+    for (DWORD total = 0; upload && total < q.fileSize;) {
+        DWORD got = 0, put = 0;
+        if (*cancel || !ReadFile(q.file, buf.data(), std::min((DWORD)buf.size(), q.fileSize - total), &got, nullptr) || !got ||
+            !WinHttpWriteData(r, buf.data(), got, &put) || put != got)
+            return 0;
+        total += got;
+        if (q.sent) q.sent(total);
+    }
+    if (!WinHttpReceiveResponse(r, nullptr)) return 0;
     DWORD status = 0, n = sizeof status;
     WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &n, nullptr);
     if (status != 200) return (int)status;
-    std::vector<char> buf(64 * 1024);
+    if (q.location) {
+        wchar_t loc[4096];
+        n = sizeof loc;
+        if (WinHttpQueryHeaders(r, WINHTTP_QUERY_LOCATION, nullptr, loc, &n, nullptr)) *q.location = narrow(loc);
+    }
     for (;;) {
         DWORD got = 0;
         if (*cancel || !WinHttpReadData(r, buf.data(), (DWORD)buf.size(), &got)) return 0;
@@ -248,11 +304,27 @@ int http(const std::string& url, const std::string& bearer, const std::string* f
     }
 }
 
-int httpJson(const std::string& url, const std::string& bearer, const std::string* form, const Cancel& cancel, Json& out) {
+int httpJson(const Request& q, const Cancel& cancel, Json& out) {
     std::string body;
-    int st = http(url, bearer, form, cancel, [&](const char* d, DWORD n) { body.append(d, n); return body.size() < (16u << 20); });
+    int st = http(q, cancel, [&](const char* d, DWORD n) { body.append(d, n); return body.size() < (16u << 20); });
     if (st == 200) out = JsonParser(body).parse();
     return st;
+}
+
+int postToken(const std::string& form, const Cancel& cancel, Json& out) {
+    Request q;
+    q.url = TOKEN_URL;
+    q.method = L"POST";
+    q.type = L"application/x-www-form-urlencoded";
+    q.body = form;
+    return httpJson(q, cancel, out);
+}
+
+Request get(const std::string& url, const std::string& bearer) {
+    Request q;
+    q.url = url;
+    q.bearer = bearer;
+    return q;
 }
 
 // ---- 登入 ----
@@ -331,7 +403,7 @@ bool login(Session& s, const Cancel& cancel) {
     std::string redirect = "http://127.0.0.1:" + std::to_string(ntohs(a.sin_port));
     std::string verifier = randomToken(), state = randomToken();
     std::string url = AUTH_URL "?response_type=code&access_type=offline&prompt=consent&code_challenge_method=S256"
-                      "&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.readonly"
+                      "&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive"
                       "&client_id=" + urlEncode(s.clientId) + "&redirect_uri=" + urlEncode(redirect) +
                       "&code_challenge=" + sha256url(verifier) + "&state=" + state;
     ShellExecuteW(nullptr, L"open", widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -342,25 +414,25 @@ bool login(Session& s, const Cancel& cancel) {
                        "&client_secret=" + urlEncode(s.clientSecret) + "&redirect_uri=" + urlEncode(redirect) +
                        "&code_verifier=" + verifier;
     Json j;
-    if (httpJson(TOKEN_URL, "", &form, cancel, j) != 200) return false;
+    if (postToken(form, cancel, j) != 200) return false;
     s.access = j["access_token"].str;
-    if (!j["refresh_token"].str.empty()) saveSecret(L"RefreshToken", j["refresh_token"].str);
+    if (!j["refresh_token"].str.empty()) saveSecret(kToken, j["refresh_token"].str);
     return !s.access.empty();
 }
 
 enum class Auth { Ok, Offline, Failed };
 
 Auth authorize(Session& s, const Cancel& cancel) {
-    std::string refresh = loadSecret(L"RefreshToken");
+    std::string refresh = loadSecret(kToken);
     if (!refresh.empty()) {
         std::string form = "grant_type=refresh_token&refresh_token=" + urlEncode(refresh) + "&client_id=" +
                            urlEncode(s.clientId) + "&client_secret=" + urlEncode(s.clientSecret);
         Json j;
-        int st = httpJson(TOKEN_URL, "", &form, cancel, j);
+        int st = postToken(form, cancel, j);
         s.access = j["access_token"].str;
         if (!s.access.empty()) return Auth::Ok;
         if (st != 400 && st != 401) return Auth::Offline;  // 網路問題不必重新登入
-        saveSecret(L"RefreshToken", "");
+        saveSecret(kToken, "");
     }
     return login(s, cancel) ? Auth::Ok : Auth::Failed;
 }
@@ -379,8 +451,8 @@ int authed(Session& s, const Cancel& cancel, std::wstring& error, const std::fun
         st = call(s.access);
         if (st == 401) s.access.clear();
     }
-    if (st == 403) error = L"Google 拒絕存取,請確認專案已啟用 Google Drive API。";
-    else if (st != 200) error = L"無法讀取 Google 雲端硬碟(" + std::to_wstring(st) + L")。";
+    if (st == 403) error = L"Google 拒絕存取,請確認專案已啟用 Google Drive API,且登入時已允許存取雲端硬碟。";
+    else if (st != 200) error = L"無法存取 Google 雲端硬碟(" + std::to_wstring(st) + L")。";
     return st;
 }
 
@@ -390,11 +462,14 @@ struct Item { std::string id; std::wstring name, modified; };
 
 struct Result {
     unsigned seq = 0;
-    bool download = false, ok = false;
+    bool ok = false, conflict = false;
     Session session;
     std::wstring error, tempPath;
+    std::string md5;
     std::vector<Item> items;
 };
+
+enum class Task { List, Download, Upload };
 
 constexpr UINT WM_RESULT = WM_APP + 1, WM_PROGRESS = WM_APP + 2;
 
@@ -402,9 +477,12 @@ struct Job {
     HWND dlg;
     Cancel cancel;
     unsigned seq;
-    bool download;
+    Task task;
     Session session;
     std::string arg;  // 搜尋字串或檔案 ID
+    std::wstring path = {};  // 以下僅供上傳使用
+    std::string md5 = {};
+    bool force = false;
 };
 
 std::wstring localTime(const std::string& iso) {  // 2026-01-02T03:04:05.000Z
@@ -434,7 +512,7 @@ void runList(Job& job, Result& r) {
     std::string url = FILES_URL "?pageSize=100&orderBy=modifiedTime%20desc&fields=files(id%2Cname%2CmodifiedTime)"
                       "&supportsAllDrives=true&includeItemsFromAllDrives=true&q=" + urlEncode(q);
     Json j;
-    r.ok = authed(r.session, job.cancel, r.error, [&](const std::string& t) { return httpJson(url, t, nullptr, job.cancel, j); }) == 200;
+    r.ok = authed(r.session, job.cancel, r.error, [&](const std::string& t) { return httpJson(get(url, t), job.cancel, j); }) == 200;
     for (auto& f : j["files"].arr) r.items.push_back({f["id"].str, widen(f["name"].str), localTime(f["modifiedTime"].str)});
 }
 
@@ -445,13 +523,16 @@ void runDownload(Job& job, Result& r) {
         HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
         if (f == INVALID_HANDLE_VALUE) return 0;
         ULONGLONG total = 0;
-        int s = http(url, t, nullptr, job.cancel, [&](const char* d, DWORD n) {
+        Md5 md5;
+        int s = http(get(url, t), job.cancel, [&](const char* d, DWORD n) {
             DWORD w = 0;
+            md5.add(d, n);
             total += n;
             PostMessageW(job.dlg, WM_PROGRESS, (WPARAM)(total / 1024), job.seq);
             return WriteFile(f, d, n, &w, nullptr) && w == n;
         });
         CloseHandle(f);
+        r.md5 = md5.hex();
         return s;
     });
     r.ok = st == 200;
@@ -459,19 +540,79 @@ void runDownload(Job& job, Result& r) {
     else DeleteFileW(path.c_str());
 }
 
+void runUpload(Job& job, Result& r) {
+    std::string id = urlEncode(job.arg);
+    // 1. 確認可以編輯,且雲端內容仍是當初下載的版本
+    Json meta;
+    std::string metaUrl = FILES_URL "/" + id + "?supportsAllDrives=true&fields=md5Checksum%2Ctrashed%2Ccapabilities%2FcanEdit";
+    int st = authed(r.session, job.cancel, r.error, [&](const std::string& t) { return httpJson(get(metaUrl, t), job.cancel, meta); });
+    if (st == 404 || (st == 200 && meta["trashed"].str == "true")) r.error = L"雲端上的檔案已被刪除或移到垃圾桶。";
+    if (st != 200 || meta["trashed"].str == "true") return;
+    if (meta["capabilities"]["canEdit"].str != "true") {
+        r.error = L"你對這個雲端檔案只有檢視權限,無法存回。";
+        return;
+    }
+    if (!job.force && meta["md5Checksum"].str != job.md5) {
+        r.conflict = true;
+        return;
+    }
+    // 2. 建立可續傳的上傳工作;全部傳完之前,雲端上的檔案不會變動
+    HANDLE f = CreateFileW(job.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        r.error = L"無法讀取暫存檔。";
+        return;
+    }
+    std::string location;
+    st = authed(r.session, job.cancel, r.error, [&](const std::string& t) {
+        Request q = get(UPLOAD_URL "/" + id + "?uploadType=resumable&supportsAllDrives=true&fields=md5Checksum", t);
+        q.method = L"PATCH";
+        q.type = L"application/json; charset=UTF-8";
+        q.body = "{}";
+        q.location = &location;
+        Json ignored;
+        return httpJson(q, job.cancel, ignored);
+    });
+    // 3. 傳送內容
+    if (st == 200) {
+        Request q;
+        q.url = location;
+        q.method = L"PUT";
+        q.type = L"application/pdf";
+        q.file = f;
+        q.fileSize = GetFileSize(f, nullptr);
+        q.sent = [&](DWORD n) { PostMessageW(job.dlg, WM_PROGRESS, (WPARAM)(n / 1024), job.seq); };
+        Json done;
+        st = location.empty() ? 0 : httpJson(q, job.cancel, done);
+        r.ok = st == 200;
+        r.md5 = done["md5Checksum"].str;
+        if (!r.ok) r.error = L"上傳中斷(" + std::to_wstring(st) + L"),請檢查網路後再試。";
+    }
+    CloseHandle(f);
+}
+
 DWORD WINAPI worker(void* p) {
     std::unique_ptr<Job> job((Job*)p);
     auto* r = new Result;
     r->seq = job->seq;
-    r->download = job->download;
     r->session = job->session;
-    job->download ? runDownload(*job, *r) : runList(*job, *r);
+    if (job->task == Task::List) runList(*job, *r);
+    else if (job->task == Task::Download) runDownload(*job, *r);
+    else runUpload(*job, *r);
     if (*job->cancel || !PostMessageW(job->dlg, WM_RESULT, 0, (LPARAM)r)) {  // 視窗已關閉
         if (!r->tempPath.empty()) DeleteFileW(r->tempPath.c_str());
         delete r;
     }
     return 0;
 }
+
+void launch(Job* job) {
+    HANDLE t = CreateThread(nullptr, 0, worker, job, 0, nullptr);
+    if (t) CloseHandle(t);
+    else delete job;
+}
+
+bool needLogin() { return g_session.access.empty() && loadSecret(kToken).empty(); }
 
 // ---- 視窗 ----
 
@@ -501,7 +642,7 @@ INT_PTR CALLBACK setupProc(HWND d, UINT m, WPARAM w, LPARAM) {
         g_session = {id, secret, ""};
         saveSecret(L"ClientId", id);
         saveSecret(L"ClientSecret", secret);
-        saveSecret(L"RefreshToken", "");
+        saveSecret(kToken, "");
         EndDialog(d, 1);
     }
     return TRUE;
@@ -521,18 +662,14 @@ struct Picker {
         cancel = std::make_shared<std::atomic<bool>>(false);
         downloading = download;
         EnableWindow(GetDlgItem(d, IDOK), FALSE);
-        auto* job = new Job{d, cancel, ++seq, download, g_session, arg};
-        HANDLE t = CreateThread(nullptr, 0, worker, job, 0, nullptr);
-        if (t) CloseHandle(t);
-        else delete job;
+        launch(new Job{d, cancel, ++seq, download ? Task::Download : Task::List, g_session, arg});
     }
 
     void list(HWND d) {
         wchar_t b[256];
         GetDlgItemTextW(d, IDC_SEARCH, b, 256);
-        bool needLogin = g_session.access.empty() && loadSecret(L"RefreshToken").empty();
-        status(d, needLogin ? L"請在瀏覽器中完成登入…" : L"讀取中…");
-        if (needLogin) EnableWindow(GetDlgItem(d, IDC_SEARCH), FALSE);  // 避免等待登入時重複開啟瀏覽器
+        status(d, needLogin() ? L"請在瀏覽器中完成登入…" : L"讀取中…");
+        if (needLogin()) EnableWindow(GetDlgItem(d, IDC_SEARCH), FALSE);  // 避免等待登入時重複開啟瀏覽器
         start(d, false, narrow(b));
     }
 
@@ -543,6 +680,7 @@ struct Picker {
         if (downloading || i < 0 || i >= (int)items.size()) return;
         KillTimer(d, 1);
         out->name = items[i].name;
+        out->id = items[i].id;
         status(d, L"下載中…");
         EnableWindow(GetDlgItem(d, IDC_LIST), FALSE);
         EnableWindow(GetDlgItem(d, IDC_SEARCH), FALSE);
@@ -555,8 +693,9 @@ struct Picker {
             return;
         }
         g_session = r.session;
-        if (r.download && r.ok) {
+        if (downloading && r.ok) {
             out->tempPath = r.tempPath;
+            out->md5 = r.md5;
             EndDialog(d, 1);
             return;
         }
@@ -565,7 +704,7 @@ struct Picker {
             EnableWindow(search, TRUE);
             SetFocus(search);
         }
-        if (r.download) {
+        if (downloading) {
             downloading = false;
             EnableWindow(GetDlgItem(d, IDC_LIST), TRUE);
             EnableWindow(GetDlgItem(d, IDOK), selected(d) >= 0);
@@ -641,7 +780,7 @@ INT_PTR CALLBACK pickerProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(w) == IDC_SEARCH && HIWORD(w) == EN_CHANGE) SetTimer(d, 1, 400, nullptr);  // 停止輸入後再搜尋
         if (LOWORD(w) == IDOK) p->openSelected(d);
         if (LOWORD(w) == IDC_LOGOUT) {
-            saveSecret(L"RefreshToken", "");
+            saveSecret(kToken, "");
             g_session.access.clear();
             EndDialog(d, 0);
         }
@@ -654,7 +793,70 @@ INT_PTR CALLBACK pickerProc(HWND d, UINT m, WPARAM w, LPARAM l) {
     return FALSE;
 }
 
+struct Uploader {
+    DriveFile* file;
+    std::wstring path;
+    Cancel cancel = std::make_shared<std::atomic<bool>>(false);
+    unsigned totalKB = 0;
+
+    void start(HWND d, bool force) {
+        SetDlgItemTextW(d, IDC_STATUS, needLogin() ? L"請在瀏覽器中完成登入…" : L"正在存回 Google 雲端硬碟…");
+        launch(new Job{d, cancel, 1, Task::Upload, g_session, file->id, path, file->md5, force});
+    }
+};
+
+INT_PTR CALLBACK uploadProc(HWND d, UINT m, WPARAM w, LPARAM l) {
+    auto* p = (Uploader*)GetWindowLongPtrW(d, DWLP_USER);
+    switch (m) {
+    case WM_INITDIALOG: {
+        SetWindowLongPtrW(d, DWLP_USER, l);
+        p = (Uploader*)l;
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        GetFileAttributesExW(p->path.c_str(), GetFileExInfoStandard, &a);
+        p->totalKB = a.nFileSizeLow / 1024;
+        p->start(d, false);
+        return TRUE;
+    }
+    case WM_PROGRESS: {
+        wchar_t b[64];
+        unsigned pct = p->totalKB ? (unsigned)((ULONGLONG)w * 100 / p->totalKB) : 100;
+        wsprintfW(b, L"正在存回 Google 雲端硬碟… %u%%", std::min(pct, 100u));
+        SetDlgItemTextW(d, IDC_STATUS, b);
+        return TRUE;
+    }
+    case WM_RESULT: {
+        std::unique_ptr<Result> r((Result*)l);
+        g_session = r->session;
+        if (r->conflict) {
+            if (MessageBoxW(d, L"這個檔案在你開啟之後,雲端上的版本已被修改。\n\n要用目前的版本覆寫嗎?選「否」可改用 Ctrl+Shift+S 存在電腦。",
+                            L"Google 雲端硬碟", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES)
+                p->start(d, true);
+            else
+                EndDialog(d, 0);
+            return TRUE;
+        }
+        if (r->ok) p->file->md5 = r->md5;
+        else MessageBoxW(d, (r->error + L"\n\n標記仍保留在畫面上,可再按一次儲存,或用 Ctrl+Shift+S 存在電腦。").c_str(),
+                         L"尚未存回雲端", MB_ICONWARNING);
+        EndDialog(d, r->ok);
+        return TRUE;
+    }
+    case WM_COMMAND:
+        if (LOWORD(w) == IDCANCEL) EndDialog(d, 0);
+        return TRUE;
+    case WM_DESTROY:
+        *p->cancel = true;
+        break;
+    }
+    return FALSE;
+}
+
 }  // namespace
+
+bool uploadDriveFile(HWND owner, DriveFile& file, const std::wstring& path) {
+    Uploader u{&file, path};
+    return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_UPLOAD), owner, uploadProc, (LPARAM)&u) == 1;
+}
 
 bool pickDriveFile(HWND owner, DriveFile& out) {
     static bool wsa = [] { WSADATA d; return WSAStartup(MAKEWORD(2, 2), &d) == 0; }();

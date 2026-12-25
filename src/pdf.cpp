@@ -363,7 +363,7 @@ bool PdfDoc::write(const std::wstring& path, FPDF_DWORD flags) {
     return check.open(path, password_, false) == FPDF_ERR_SUCCESS && check.pageCount() == pageCount();
 }
 
-PdfDoc::SaveResult PdfDoc::save(const std::wstring& target) {
+PdfDoc::SaveResult PdfDoc::save(const std::wstring& target, bool temporary) {
     bool wasDirty = dirty();
     purgeHidden();
     forceDirty_ = wasDirty;
@@ -379,7 +379,7 @@ PdfDoc::SaveResult PdfDoc::save(const std::wstring& target) {
     close();
     // 直接覆寫內容而非改名取代,保留檔案的權限與雲端硬碟同步關聯
     bool copied = CopyFileW(tmp.c_str(), target.c_str(), FALSE);
-    if (copied && open(target, pw, false) == FPDF_ERR_SUCCESS) {
+    if (copied && open(target, pw, temporary) == FPDF_ERR_SUCCESS) {
         DeleteFileW(tmp.c_str());
     } else {
         // 目標無法寫入:改以暫存檔繼續工作,使用者的標記不會遺失

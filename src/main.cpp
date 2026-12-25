@@ -50,7 +50,8 @@ static struct App {
     int dpi = 96;
 
     std::unique_ptr<PdfDoc> doc;
-    std::wstring path, name;  // path 為空表示尚未存到本機(來自雲端)
+    std::wstring path, name;  // path 為空表示檔案來自雲端,儲存時上傳回 drive
+    DriveFile drive;
 
     double zoom = 1;
     bool fit = true;
@@ -493,10 +494,20 @@ static bool saveAs() {
     return GetSaveFileNameW(&o) && saveTo(f);
 }
 
+static bool saveToDrive() {
+    SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    bool ok = g.doc->save(tempPdfPath(), true) == PdfDoc::SaveResult::Ok;
+    if (!ok) MessageBoxW(g.main, L"無法產生 PDF 檔案,請確認磁碟空間是否足夠。", kTitle, MB_ICONERROR);
+    ok = ok && uploadDriveFile(g.main, g.drive, g.doc->backing());
+    if (!ok) g.doc->markDirty();  // 還沒進到雲端,關閉前仍要提醒
+    afterReload();
+    return ok;
+}
+
 static bool save() {
     if (!g.doc) return false;
-    if (g.path.empty()) return saveAs();
-    return !g.doc->dirty() || saveTo(g.path);
+    if (!g.doc->dirty()) return true;
+    return g.path.empty() ? saveToDrive() : saveTo(g.path);
 }
 
 // 有未儲存的標記時詢問;回傳 false 表示使用者取消
@@ -506,7 +517,7 @@ static bool confirmDiscard() {
     return r == IDNO || (r == IDYES && save());
 }
 
-static void openPath(const std::wstring& file, const std::wstring& name, bool temporary) {
+static bool openPath(const std::wstring& file, const std::wstring& name, bool temporary) {
     auto doc = std::make_unique<PdfDoc>();
     SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     unsigned long e = doc->open(file, "", temporary);
@@ -522,7 +533,7 @@ static void openPath(const std::wstring& file, const std::wstring& name, bool te
         if (e != FPDF_ERR_PASSWORD)
             MessageBoxW(g.main, (e == FPDF_ERR_FILE ? L"無法讀取檔案:\n" + name : L"這不是有效的 PDF,或檔案已損毀:\n" + name).c_str(),
                         kTitle, MB_ICONERROR);
-        return;
+        return false;
     }
     g.doc = std::move(doc);
     g.path = temporary ? L"" : file;
@@ -531,6 +542,7 @@ static void openPath(const std::wstring& file, const std::wstring& name, bool te
     if (g.fit) g.zoom = min(fitZoom(), 1.5);
     afterReload();
     layout();
+    return true;
 }
 
 static void openDialog() {
@@ -565,7 +577,7 @@ static void command(int id) {
     case ID_DRIVE: {
         DriveFile f;
         if (!confirmDiscard() || !pickDriveFile(g.main, f)) break;
-        openPath(f.tempPath, f.name, true);
+        if (openPath(f.tempPath, f.name, true)) g.drive = f;
         break;
     }
     case ID_SAVE: save(); break;
@@ -610,7 +622,7 @@ static void layoutToolbar() {
 
 static bool enabled(int id) {
     if (id == ID_OPEN || id == ID_DRIVE) return true;
-    if (id == ID_SAVE) return g.doc && (g.doc->dirty() || g.path.empty());
+    if (id == ID_SAVE) return g.doc && g.doc->dirty();
     return g.doc != nullptr;
 }
 

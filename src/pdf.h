@@ -36,7 +36,10 @@ public:
     // temporary = true 時,檔案會在關閉後刪除(例如從雲端下載的暫存檔)。
     unsigned long open(const std::wstring& path, const std::string& password, bool temporary);
     enum class SaveResult { Ok, WriteFailed, ReplaceFailed };
-    SaveResult save(const std::wstring& target);
+    // temporary 意義同 open()。
+    SaveResult save(const std::wstring& target, bool temporary = false);
+    const std::wstring& backing() const { return backing_; }  // 目前內容所在的檔案
+    void markDirty() { forceDirty_ = true; }
 
     int pageCount() const { return (int)sizes_.size(); }
     FS_SIZEF pageSize(int i) const { return sizes_[i]; }

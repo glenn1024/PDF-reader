@@ -3,6 +3,7 @@
 #define IDD_INPUT 100
 #define IDD_DRIVE 101
 #define IDD_SETUP 102
+#define IDD_UPLOAD 103
 #define IDC_PROMPT 1001
 #define IDC_EDIT 1002
 #define IDC_LIST 1003
