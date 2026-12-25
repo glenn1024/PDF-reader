@@ -545,7 +545,7 @@ static bool openPath(const std::wstring& file, const std::wstring& name, bool te
     return true;
 }
 
-static void openDialog() {
+static void openDialog(const wchar_t* folder = nullptr) {
     if (!confirmDiscard()) return;
     wchar_t f[32768] = L"";
     OPENFILENAMEW o{sizeof o};
@@ -553,8 +553,46 @@ static void openDialog() {
     o.lpstrFilter = L"PDF 檔案 (*.pdf)\0*.pdf\0所有檔案\0*.*\0";
     o.lpstrFile = f;
     o.nMaxFile = 32768;
+    o.lpstrInitialDir = folder;
     o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
     if (GetOpenFileNameW(&o)) openPath(f, baseName(f), false);
+}
+
+// 找不到雲端硬碟電腦版時,說明兩種連接方式。回傳 true 表示要使用自己的 OAuth 用戶端。
+static bool chooseDriveMethod() {
+    const TASKDIALOG_BUTTON b[] = {
+        {100, L"使用 Google 雲端硬碟電腦版(建議)\n開啟 Google 官方下載頁。安裝並登入後,再按一次「Google 雲端」即可選檔,儲存會自動同步。"},
+        {101, L"使用自己的 OAuth 用戶端(進階)\n不必安裝其他軟體,但需要在 Google Cloud 建立專案並設定。"}};
+    TASKDIALOGCONFIG c{};
+    c.cbSize = sizeof c;
+    c.hwndParent = g.main;
+    c.hInstance = g.inst;
+    c.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    c.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    c.pszWindowTitle = kTitle;
+    c.pszMainInstruction = L"連接 Google 雲端硬碟";
+    c.pszContent = L"找不到執行中的 Google 雲端硬碟電腦版。如果已經安裝,請先啟動並登入。";
+    c.cButtons = 2;
+    c.pButtons = b;
+    c.nDefaultButton = 100;
+    int id = 0;
+    if (FAILED(TaskDialogIndirect(&c, &id, nullptr, nullptr))) return false;
+    if (id == 100) ShellExecuteW(g.main, L"open", L"https://www.google.com/drive/download/", nullptr, nullptr, SW_SHOWNORMAL);
+    return id == 101;
+}
+
+static void openFromDrive() {
+    bool setup = GetKeyState(VK_SHIFT) < 0;  // 按住 Shift:重新設定 OAuth 用戶端
+    if (!setup && !driveLoggedIn()) {
+        std::wstring folder = driveDesktopFolder();
+        if (!folder.empty()) {
+            openDialog(folder.c_str());
+            return;
+        }
+        if (!chooseDriveMethod()) return;
+    }
+    DriveFile f;
+    if (confirmDiscard() && pickDriveFile(g.main, f) && openPath(f.tempPath, f.name, true)) g.drive = f;
 }
 
 // ---- 命令 ----
@@ -574,12 +612,7 @@ static void command(int id) {
     }
     switch (id) {
     case ID_OPEN: openDialog(); break;
-    case ID_DRIVE: {
-        DriveFile f;
-        if (!confirmDiscard() || !pickDriveFile(g.main, f)) break;
-        if (openPath(f.tempPath, f.name, true)) g.drive = f;
-        break;
-    }
+    case ID_DRIVE: openFromDrive(); break;
     case ID_SAVE: save(); break;
     case ID_SAVEAS: saveAs(); break;
     case ID_ZOOMOUT: zoomStep(-1, viewCenter()); break;

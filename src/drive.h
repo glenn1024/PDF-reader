@@ -10,6 +10,12 @@ struct DriveFile {
     std::wstring tempPath;  // 下載後的暫存檔,由呼叫者負責刪除
 };
 
+// 是否已用自己的 OAuth 用戶端登入過
+bool driveLoggedIn();
+
+// 「Google 雲端硬碟電腦版」的所在位置(例如 G:\\);找不到時回傳空字串。
+std::wstring driveDesktopFolder();
+
 // 顯示挑選視窗。使用者選好檔案且下載完成時回傳 true。
 bool pickDriveFile(HWND owner, DriveFile& out);
 

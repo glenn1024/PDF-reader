@@ -34,12 +34,14 @@
 
 ## Google 雲端硬碟
 
-### 方法一:Google 雲端硬碟電腦版(不需設定)
+### 方法一:Google 雲端硬碟電腦版(建議,不需設定)
 
-安裝 [Google 雲端硬碟電腦版](https://www.google.com/drive/download/) 後,雲端檔案會出現在檔案總管(通常是 G:)。
-用 Ctrl+O 開啟即可,按 Ctrl+S 儲存的標記會自動同步回雲端。
+1. 安裝 [Google 雲端硬碟電腦版](https://www.google.com/drive/download/) 並登入。
+2. 在 PDF Reader 點「Google 雲端」,就會直接開啟你的雲端硬碟資料夾。
 
-### 方法二:程式內建的「Google 雲端」按鈕
+按 Ctrl+S 儲存的標記會由 Google 的程式自動同步回雲端。
+
+### 方法二:自己的 OAuth 用戶端(進階)
 
 不必安裝其他軟體,但 Google 要求每個程式有自己的 OAuth 用戶端,所以第一次需要設定:
 
@@ -47,7 +49,7 @@
 2. 在「API 和服務」→「程式庫」啟用 **Google Drive API**。
 3. 設定 OAuth 同意畫面:使用者類型選「外部」。完成後到[「目標對象」頁面](https://console.cloud.google.com/auth/audience)按「**發布應用程式**」,或在同一頁的「測試使用者」加入要登入的 Google 帳號。兩者都沒做,登入時會出現「403: access_denied」。
 4. 在「憑證」建立 OAuth 用戶端 ID,應用程式類型選 **電腦版應用程式**。
-5. 在程式中點「Google 雲端」,貼上用戶端 ID 與密鑰,再於瀏覽器登入。
+5. 在程式中按住 Shift 點「Google 雲端」,貼上用戶端 ID 與密鑰,再於瀏覽器登入。
 
 注意事項:
 

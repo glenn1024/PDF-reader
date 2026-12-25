@@ -858,6 +858,28 @@ bool uploadDriveFile(HWND owner, DriveFile& file, const std::wstring& path) {
     return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_UPLOAD), owner, uploadProc, (LPARAM)&u) == 1;
 }
 
+bool driveLoggedIn() { return !loadSecret(kToken).empty(); }
+
+std::wstring driveDesktopFolder() {
+    DWORD drives = GetLogicalDrives();
+    for (int i = 2; i < 26; i++) {  // 串流模式:虛擬磁碟機
+        if (!(drives >> i & 1)) continue;
+        wchar_t root[] = {(wchar_t)(L'A' + i), L':', L'\\', 0}, label[64] = L"";
+        UINT type = GetDriveTypeW(root);
+        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;  // 略過可能卡住的網路磁碟
+        if (GetVolumeInformationW(root, label, 64, nullptr, nullptr, nullptr, nullptr, 0) && !lstrcmpiW(label, L"Google Drive"))
+            return root;
+    }
+    wchar_t home[MAX_PATH];  // 鏡像模式:使用者資料夾內的實體資料夾
+    if (DWORD n = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH); n && n < MAX_PATH)
+        for (const wchar_t* name : {L"我的雲端硬碟", L"My Drive", L"我的云端硬盘"}) {
+            std::wstring p = std::wstring(home) + L"\\" + name;
+            DWORD a = GetFileAttributesW(p.c_str());
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) return p;
+        }
+    return {};
+}
+
 bool pickDriveFile(HWND owner, DriveFile& out) {
     static bool wsa = [] { WSADATA d; return WSAStartup(MAKEWORD(2, 2), &d) == 0; }();
     if (!wsa) return false;
