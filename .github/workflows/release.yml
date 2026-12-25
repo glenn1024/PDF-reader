@@ -51,6 +51,8 @@ jobs:
             build/core_test.exe
             build/net_test.exe
             build/pdfium.dll
+            build/PDFReader.exe
+            tests/ui_test.ps1
           if-no-files-found: error
 
   test-windows:
@@ -63,12 +65,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
       - name: Core tests
-        working-directory: tests
+        working-directory: tests/build
         run: |
           ./core_test.exe keep
           if ($LASTEXITCODE) { exit 1 }
       - name: Query and verify the latest release
-        run: ./tests/net_test.exe
+        run: ./tests/build/net_test.exe
+      - name: Sidebar hover
+        working-directory: tests/build
+        run: ../tests/ui_test.ps1 "$PWD/PDFReader.exe" "$PWD/copy.pdf"
       - name: Install, open a PDF, update, uninstall
         run: |
           $ErrorActionPreference = 'Stop'
@@ -76,7 +81,7 @@ jobs:
           $p = Start-Process $setup /S -Wait -PassThru
           if ($p.ExitCode) { throw "setup exited with $($p.ExitCode)" }
           $dir = "$env:LOCALAPPDATA\Programs\PDFReader"
-          $pdf = (Get-Item 'tests/copy.pdf').FullName
+          $pdf = (Get-Item 'tests/build/copy.pdf').FullName
           $app = Start-Process "$dir\PDFReader.exe" "`"$pdf`"" -PassThru
           foreach ($i in 1..20) { Start-Sleep 1; $app.Refresh(); if ($app.HasExited -or $app.MainWindowTitle -like 'copy.pdf*') { break } }
           if ($app.HasExited) { throw "app exited with $($app.ExitCode)" }
