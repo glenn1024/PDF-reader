@@ -1,0 +1,80 @@
+# PDF Reader
+
+極輕量的 Windows PDF 閱讀器:開啟就能看,拖曳就能畫螢光筆。
+
+- 原生 Win32 程式,執行檔約 0.4 MB,加上 PDFium(Chrome 使用的 PDF 引擎)約 8 MB,免安裝
+- 螢光筆存成標準 PDF 註解,可在 macOS 預覽程式、Acrobat、Edge 等閱讀器檢視
+- 需要 Windows 10(1703 以上)或 Windows 11,64 位元
+
+## 使用方式
+
+把 `PDFReader.exe` 和 `pdfium.dll` 放在同一個資料夾,執行 `PDFReader.exe`。
+想設為預設程式:在 PDF 檔上按右鍵 →「開啟檔案」→「選擇其他應用程式」→ 選 `PDFReader.exe`。
+
+螢光筆有兩種用法:
+
+1. 先選取文字,再點工具列上的顏色。
+2. 先點顏色開啟螢光筆模式,之後拖曳過的文字會直接標記;再點一次同色或按 Esc 關閉。
+
+在標記上按右鍵可以改色或移除。掃描的 PDF 沒有文字可選,螢光筆模式下可直接框選範圍。
+
+| 快速鍵 | 功能 |
+| --- | --- |
+| Ctrl+O / Ctrl+D | 開啟本機檔案 / Google 雲端硬碟 |
+| Ctrl+S / Ctrl+Shift+S | 儲存 / 另存新檔 |
+| Ctrl+H | 標記選取的文字,或切換螢光筆模式 |
+| Ctrl+Z / Ctrl+Y | 復原 / 重做(到上次儲存為止) |
+| Ctrl+C | 複製文字 |
+| Ctrl+滾輪、Ctrl +/- | 縮放 |
+| Ctrl+0 / Ctrl+1 | 符合寬度 / 100% |
+| Ctrl+G | 前往頁面 |
+
+## Google 雲端硬碟
+
+### 方法一:Google 雲端硬碟電腦版(不需設定)
+
+安裝 [Google 雲端硬碟電腦版](https://www.google.com/drive/download/) 後,雲端檔案會出現在檔案總管(通常是 G:)。
+用 Ctrl+O 開啟即可,按 Ctrl+S 儲存的標記會自動同步回雲端。
+
+### 方法二:程式內建的「Google 雲端」按鈕
+
+不必安裝其他軟體,但 Google 要求每個程式有自己的 OAuth 用戶端,所以第一次需要設定:
+
+1. 到 [Google Cloud Console](https://console.cloud.google.com/) 建立專案。
+2. 在「API 和服務」→「程式庫」啟用 **Google Drive API**。
+3. 設定 OAuth 同意畫面:使用者類型選「外部」,並把自己的 Google 帳號加入測試使用者。
+4. 在「憑證」建立 OAuth 用戶端 ID,應用程式類型選 **電腦版應用程式**。
+5. 在程式中點「Google 雲端」,貼上用戶端 ID 與密鑰,再於瀏覽器登入。
+
+注意事項:
+
+- 同意畫面若停在「測試」狀態,Google 會讓登入在 7 天後失效,屆時需重新登入。發布為「正式版」可避免,登入時會多一個「未經驗證的應用程式」提醒。
+- 只要求唯讀權限(`drive.readonly`),不會更動雲端上的檔案。標記後按儲存,會請你選擇存在電腦的哪個位置。
+- 憑證以 Windows 帳號加密(DPAPI),存在 `HKCU\Software\PDFReader`。
+- 要重新設定,請按住 Shift 再點「Google 雲端」。
+
+## 建置
+
+需要 CMake 3.20 以上;PDFium 會自動下載並驗證雜湊值。
+
+Windows(Visual Studio 2022):
+
+```
+cmake -B build -A x64
+cmake --build build --config Release
+```
+
+Linux 交叉編譯(`g++-mingw-w64-x86-64`):
+
+```
+cmake -B build -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake -DBUILD_TESTS=ON
+cmake --build build
+```
+
+`core_test.exe` 會測試標記、復原、存檔與選字。
+
+| 檔案 | 內容 |
+| --- | --- |
+| `src/pdf.*` | PDF 核心:選字、螢光筆、復原、存檔 |
+| `src/drive.*` | Google 登入、檔案清單、下載 |
+| `src/main.cpp` | 視窗、工具列、頁面顯示與操作 |

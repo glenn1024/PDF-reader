@@ -1,0 +1,50 @@
+cmake_minimum_required(VERSION 3.20)
+project(PDFReader LANGUAGES CXX RC)
+if(NOT WIN32)
+  message(FATAL_ERROR "This is a Windows app. On Linux use: cmake -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake ...")
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+include(FetchContent)
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
+FetchContent_Declare(pdfium
+  URL https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8230/pdfium-win-x64.tgz
+  URL_HASH SHA256=87e9e231c61305fb571cd18e2fa19f9d95a2f3604bd2214a82153da9bfaebdfa)
+FetchContent_MakeAvailable(pdfium)
+
+add_library(common INTERFACE)
+target_include_directories(common INTERFACE src SYSTEM ${pdfium_SOURCE_DIR}/include)
+target_compile_definitions(common INTERFACE UNICODE _UNICODE NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_link_libraries(common INTERFACE ${pdfium_SOURCE_DIR}/lib/pdfium.dll.lib)
+if(MSVC)
+  target_compile_options(common INTERFACE /utf-8 /W3)
+else()
+  target_compile_options(common INTERFACE -Wall -Wextra -Wno-missing-field-initializers -Wno-cast-function-type
+    -ffunction-sections -fdata-sections)
+  target_link_options(common INTERFACE -static -s -Wl,--gc-sections)
+endif()
+
+set(APP_LIBS comctl32 comdlg32 gdiplus msimg32 shell32 winhttp ws2_32 crypt32 bcrypt advapi32)
+add_executable(PDFReader WIN32 src/main.cpp src/pdf.cpp src/drive.cpp src/app.rc)
+target_link_libraries(PDFReader common ${APP_LIBS})
+if(MINGW)
+  target_link_options(PDFReader PRIVATE -municode)
+endif()
+add_custom_command(TARGET PDFReader POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+  ${pdfium_SOURCE_DIR}/bin/pdfium.dll $<TARGET_FILE_DIR:PDFReader>)
+
+option(BUILD_TESTS "Build the core tests" OFF)
+if(BUILD_TESTS)
+  enable_testing()
+  add_executable(core_test tests/core_test.cpp src/pdf.cpp)
+  target_link_libraries(core_test common)
+  add_test(NAME core COMMAND core_test)
+endif()

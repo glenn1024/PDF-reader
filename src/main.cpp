@@ -1,0 +1,1038 @@
+// PDF Reader:主視窗、工具列、頁面檢視與滑鼠/鍵盤操作。
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <algorithm>
+using std::max;
+using std::min;
+#include <gdiplus.h>
+#include <cmath>
+#include <list>
+#include "drive.h"
+#include "pdf.h"
+#include "resource.h"
+
+static const wchar_t* kTitle = L"PDF Reader";
+constexpr int kTile = 1024;                       // 每塊點陣圖的邊長(像素)
+constexpr size_t kTileBudget = 96u * 1024 * 1024;  // 點陣圖快取上限
+constexpr double kMinZoom = 0.1, kMaxZoom = 6.0;
+
+struct Color { const wchar_t* name; COLORREF rgb; };
+static const Color kColors[] = {{L"黃色", RGB(255, 226, 74)}, {L"綠色", RGB(156, 226, 122)}, {L"藍色", RGB(140, 200, 255)},
+                                {L"粉紅色", RGB(255, 160, 190)}, {L"紫色", RGB(208, 170, 250)}};
+constexpr int kColorCount = 5;
+
+enum Cmd {
+    ID_OPEN = 1, ID_DRIVE, ID_SAVE, ID_SAVEAS, ID_ZOOMOUT, ID_ZOOMTEXT, ID_ZOOMIN, ID_FIT, ID_PAGE, ID_HIGHLIGHT,
+    ID_COPY, ID_UNDO, ID_REDO, ID_REMOVE, ID_ESCAPE, ID_COLOR = 100
+};
+
+struct Tile {
+    int page, tx, ty, w, h;
+    bool stale;
+    HBITMAP bmp;
+    void* bits;
+};
+
+struct Button {
+    int id;
+    std::wstring text;
+    int width;  // 以 96 DPI 為準
+    RECT rc;
+};
+
+static struct App {
+    HINSTANCE inst;
+    HWND main, view;
+    HFONT font = nullptr;
+    int dpi = 96;
+
+    std::unique_ptr<PdfDoc> doc;
+    std::wstring path, name;  // path 為空表示尚未存到本機(來自雲端)
+
+    double zoom = 1;
+    bool fit = true;
+    int sx = 0, sy = 0, contentW = 0, contentH = 0;
+    std::vector<int> top;
+    std::list<Tile> tiles;  // 最近使用的在最前面
+
+    bool hlMode = false;
+    int color = 0;
+    enum { None, Text, Area } drag = None;
+    TextPos anchor, caret;
+    int areaPage = 0;
+    POINT areaFrom{}, areaTo{};  // 頁面內的裝置座標
+    int menuPage = -1, menuAnnot = -1;
+
+    std::vector<Button> buttons;
+    int hover = 0, pressed = 0;
+} g;
+
+static int S(int v) { return MulDiv(v, g.dpi, 96); }
+static int toolbarH() { return S(44); }
+
+// ---- 版面 ----
+
+static double scale() { return g.zoom * g.dpi / 72.0; }
+static int pageW(int i) { return max(1, (int)std::lround(g.doc->pageSize(i).width * scale())); }
+static int pageH(int i) { return max(1, (int)std::lround(g.doc->pageSize(i).height * scale())); }
+static SIZE viewSize() {
+    RECT r;
+    GetClientRect(g.view, &r);
+    return {r.right, r.bottom};
+}
+static POINT pageOrigin(int i) { return {(g.contentW - pageW(i)) / 2 - g.sx, g.top[i] - g.sy}; }
+
+static int pageAtY(int y) {  // y 為內容座標
+    int i = (int)(std::upper_bound(g.top.begin(), g.top.end(), y) - g.top.begin()) - 1;
+    return max(0, i);
+}
+static int currentPage() { return g.doc ? pageAtY(g.sy + viewSize().cy / 3) : 0; }
+
+static void dropTiles() {
+    for (auto& t : g.tiles) DeleteObject(t.bmp);
+    g.tiles.clear();
+}
+
+static void refreshToolbar() {
+    RECT r;
+    GetClientRect(g.main, &r);
+    r.bottom = toolbarH();
+    InvalidateRect(g.main, &r, FALSE);
+}
+
+static void updateTitle() {
+    std::wstring t = g.doc ? (g.doc->dirty() ? L"● " : L"") + g.name + L" - " + kTitle : kTitle;
+    SetWindowTextW(g.main, t.c_str());
+    refreshToolbar();
+}
+
+static void applyScroll() {
+    SIZE v = viewSize();
+    g.sx = max(0, min(g.sx, g.contentW - (int)v.cx));
+    g.sy = max(0, min(g.sy, g.contentH - (int)v.cy));
+    SCROLLINFO si{sizeof si, SIF_RANGE | SIF_PAGE | SIF_POS};
+    si.nMax = g.doc ? g.contentH - 1 : 0;
+    si.nPage = v.cy;
+    si.nPos = g.sy;
+    SetScrollInfo(g.view, SB_VERT, &si, TRUE);
+    si.nMax = g.doc ? g.contentW - 1 : 0;
+    si.nPage = v.cx;
+    si.nPos = g.sx;
+    SetScrollInfo(g.view, SB_HORZ, &si, TRUE);
+    InvalidateRect(g.view, nullptr, FALSE);
+    refreshToolbar();
+}
+
+static void layout() {
+    if (!g.doc) {
+        g.contentW = g.contentH = g.sx = g.sy = 0;
+        applyScroll();
+        return;
+    }
+    int n = g.doc->pageCount(), gap = S(12), widest = 0, y = gap;
+    g.top.resize(n);
+    for (int i = 0; i < n; i++) {
+        g.top[i] = y;
+        y += pageH(i) + gap;
+        widest = max(widest, pageW(i));
+    }
+    g.contentH = y;
+    g.contentW = max((int)viewSize().cx, widest + 2 * gap);
+    applyScroll();
+}
+
+static double fitZoom() {
+    float w = 1;
+    for (int i = 0; i < g.doc->pageCount(); i++) w = max(w, g.doc->pageSize(i).width);
+    // 固定扣除捲軸寬度,避免捲軸出現與否造成來回縮放
+    RECT r;
+    GetClientRect(g.main, &r);
+    int avail = r.right - 2 * S(12) - GetSystemMetricsForDpi(SM_CXVSCROLL, g.dpi);
+    return max(kMinZoom, min(kMaxZoom, avail * 72.0 / g.dpi / w));
+}
+
+// 縮放時讓 anchor(檢視區座標)下方的內容保持不動
+static void setZoom(double z, bool fit, POINT anchor) {
+    if (!g.doc) return;
+    z = max(kMinZoom, min(kMaxZoom, z));
+    int p = pageAtY(g.sy + anchor.y);
+    POINT o = pageOrigin(p);
+    double fx = double(anchor.x - o.x) / pageW(p), fy = double(anchor.y - o.y) / pageH(p);
+    g.fit = fit;
+    g.zoom = z;
+    dropTiles();
+    layout();
+    g.sx = (g.contentW - pageW(p)) / 2 + (int)std::lround(fx * pageW(p)) - anchor.x;
+    g.sy = g.top[p] + (int)std::lround(fy * pageH(p)) - anchor.y;
+    applyScroll();
+}
+static POINT viewCenter() {
+    SIZE v = viewSize();
+    return {v.cx / 2, v.cy / 2};
+}
+static void zoomStep(int dir, POINT at) {
+    static const double steps[] = {.1, .25, .33, .5, .67, .75, .9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6};
+    double z = g.zoom;
+    if (dir > 0) {
+        for (double s : steps)
+            if (s > g.zoom + .005) { z = s; break; }
+    } else {
+        for (double s : steps)
+            if (s < g.zoom - .005) z = s;
+    }
+    setZoom(z, false, at);
+}
+
+static void scrollBy(int dx, int dy) {
+    g.sx += dx;
+    g.sy += dy;
+    applyScroll();
+}
+static void goToPage(int p) {
+    if (!g.doc) return;
+    g.sy = g.top[max(0, min(p, g.doc->pageCount() - 1))] - S(12);
+    applyScroll();
+}
+
+// ---- 頁面座標轉換 ----
+
+static void toPage(int p, POINT dev, double& x, double& y) {
+    FPDF_DeviceToPage(g.doc->page(p), 0, 0, pageW(p), pageH(p), 0, dev.x, dev.y, &x, &y);
+}
+static RECT toView(int p, const FS_RECTF& r) {
+    int x1, y1, x2, y2;
+    FPDF_PageToDevice(g.doc->page(p), 0, 0, pageW(p), pageH(p), 0, r.left, r.top, &x1, &y1);
+    FPDF_PageToDevice(g.doc->page(p), 0, 0, pageW(p), pageH(p), 0, r.right, r.bottom, &x2, &y2);
+    POINT o = pageOrigin(p);
+    return {min(x1, x2) + o.x, min(y1, y2) + o.y, max(x1, x2) + o.x, max(y1, y2) + o.y};
+}
+// 檢視區座標 -> 頁碼與頁內裝置座標
+static int locate(POINT pt, POINT& dev, bool clamp) {
+    int p = pageAtY(g.sy + pt.y);
+    POINT o = pageOrigin(p);
+    dev = {pt.x - o.x, pt.y - o.y};
+    if (clamp) {
+        dev.x = max(0L, min(dev.x, (LONG)pageW(p) - 1));
+        dev.y = max(0L, min(dev.y, (LONG)pageH(p) - 1));
+    } else if (dev.x < 0 || dev.y < 0 || dev.x >= pageW(p) || dev.y >= pageH(p)) {
+        return -1;
+    }
+    return p;
+}
+static TextPos textAt(POINT pt) {
+    POINT dev;
+    int p = locate(pt, dev, true);
+    double x, y;
+    toPage(p, dev, x, y);
+    return g.doc->nearest(p, x, y);
+}
+
+// ---- 繪製 ----
+
+static void renderTile(Tile& t) {
+    FPDF_BITMAP b = FPDFBitmap_CreateEx(t.w, t.h, FPDFBitmap_BGRx, t.bits, t.w * 4);
+    FPDFBitmap_FillRect(b, 0, 0, t.w, t.h, 0xFFFFFFFF);
+    if (FPDF_PAGE p = g.doc->page(t.page))
+        FPDF_RenderPageBitmap(b, p, -t.tx * kTile, -t.ty * kTile, pageW(t.page), pageH(t.page), 0, FPDF_ANNOT | FPDF_LCD_TEXT);
+    FPDFBitmap_Destroy(b);
+    t.stale = false;
+}
+
+static Tile* findTile(int page, int tx, int ty) {
+    for (auto it = g.tiles.begin(); it != g.tiles.end(); ++it)
+        if (it->page == page && it->tx == tx && it->ty == ty) {
+            g.tiles.splice(g.tiles.begin(), g.tiles, it);
+            return &g.tiles.front();
+        }
+    return nullptr;
+}
+
+static Tile* newTile(int page, int tx, int ty) {
+    Tile t{page, tx, ty, min(kTile, pageW(page) - tx * kTile), min(kTile, pageH(page) - ty * kTile), true, nullptr, nullptr};
+    BITMAPINFO bi{};
+    bi.bmiHeader = {sizeof(BITMAPINFOHEADER), t.w, -t.h, 1, 32, BI_RGB};
+    t.bmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &t.bits, nullptr, 0);
+    if (!t.bmp) return nullptr;
+    g.tiles.push_front(t);
+    return &g.tiles.front();
+}
+
+static void trimTiles(size_t visible) {
+    size_t used = 0, n = 0;
+    for (auto it = g.tiles.begin(); it != g.tiles.end();) {
+        used += (size_t)it->w * it->h * 4;
+        if (++n > visible && used > kTileBudget) {
+            DeleteObject(it->bmp);
+            it = g.tiles.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+static void tint(HDC dc, const RECT& r, COLORREF c, BYTE alpha) {
+    static HDC src = nullptr;
+    static DWORD* px;
+    if (!src) {
+        BITMAPINFO bi{};
+        bi.bmiHeader = {sizeof(BITMAPINFOHEADER), 1, 1, 1, 32, BI_RGB};
+        src = CreateCompatibleDC(nullptr);
+        SelectObject(src, CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, (void**)&px, nullptr, 0));
+    }
+    GdiFlush();
+    *px = GetRValue(c) << 16 | GetGValue(c) << 8 | GetBValue(c);
+    AlphaBlend(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, src, 0, 0, 1, 1, {AC_SRC_OVER, 0, alpha, 0});
+}
+
+static bool hasSelection() { return g.doc && g.anchor.page >= 0 && !(g.anchor == g.caret); }
+static void selection(TextPos& a, TextPos& b) {
+    a = min(g.anchor, g.caret);
+    b = max(g.anchor, g.caret);
+}
+static std::vector<FS_RECTF> selectionRects(int page, TextPos a, TextPos b) {
+    return g.doc->lineRects(page, page == a.page ? a.idx : 0, page == b.page ? b.idx : (int)g.doc->chars(page).size());
+}
+static RECT areaRect() {
+    return {min(g.areaFrom.x, g.areaTo.x), min(g.areaFrom.y, g.areaTo.y), max(g.areaFrom.x, g.areaTo.x), max(g.areaFrom.y, g.areaTo.y)};
+}
+
+static void fill(HDC dc, const RECT& r, COLORREF c) {
+    SetDCBrushColor(dc, c);
+    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+}
+
+static void paintView(HDC dc) {
+    SIZE v = viewSize();
+    RECT all{0, 0, v.cx, v.cy};
+    fill(dc, all, RGB(225, 227, 231));
+    if (!g.doc) {
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(105, 110, 120));
+        SelectObject(dc, g.font);
+        RECT t = all;
+        t.top = v.cy / 2 - S(30);
+        DrawTextW(dc, L"將 PDF 拖曳到這裡,或按 Ctrl+O 開啟檔案", -1, &t, DT_CENTER | DT_TOP | DT_NOPREFIX);
+        return;
+    }
+    HDC mem = CreateCompatibleDC(dc);
+    ULONGLONG start = GetTickCount64();
+    size_t visible = 0;
+    bool pending = false;
+    TextPos a, b;
+    if (hasSelection()) selection(a, b);
+    COLORREF selColor = g.hlMode ? kColors[g.color].rgb : RGB(50, 120, 230);
+    for (int p = pageAtY(g.sy); p < g.doc->pageCount() && g.top[p] < g.sy + v.cy; p++) {
+        POINT o = pageOrigin(p);
+        int w = pageW(p), h = pageH(p);
+        RECT pr{o.x, o.y, o.x + w, o.y + h};
+        fill(dc, pr, RGB(255, 255, 255));
+        int x0 = max(0, (int)-o.x) / kTile, y0 = max(0, (int)-o.y) / kTile;
+        for (int ty = y0; ty * kTile < h && o.y + ty * kTile < v.cy; ty++)
+            for (int tx = x0; tx * kTile < w && o.x + tx * kTile < v.cx; tx++) {
+                Tile* t = findTile(p, tx, ty);
+                // 每次重畫最多花約 30ms 產生新圖塊,其餘留到下一次,捲動才不會卡住
+                bool time = GetTickCount64() - start < 30;
+                if (!t && time) t = newTile(p, tx, ty);
+                if (t && t->stale && time) renderTile(*t);
+                if (!t || t->stale) pending = true;
+                if (!t) continue;
+                visible++;
+                SelectObject(mem, t->bmp);
+                BitBlt(dc, o.x + tx * kTile, o.y + ty * kTile, t->w, t->h, mem, 0, 0, SRCCOPY);
+            }
+        if (hasSelection() && p >= a.page && p <= b.page)
+            for (auto& r : selectionRects(p, a, b)) tint(dc, toView(p, r), selColor, g.hlMode ? 130 : 80);
+        if (g.drag == App::Area && p == g.areaPage) {
+            RECT r = areaRect();
+            OffsetRect(&r, o.x, o.y);
+            tint(dc, r, selColor, 130);
+        }
+    }
+    DeleteDC(mem);
+    trimTiles(visible);
+    if (pending) PostMessageW(g.view, WM_APP, 0, 0);  // 等 EndPaint 之後再要求重畫
+}
+
+static void buffered(HWND h, const RECT& r, void (*paint)(HDC)) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, max(1L, r.right), max(1L, r.bottom));
+    HGDIOBJ old = SelectObject(mem, bmp);
+    paint(mem);
+    BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+
+// ---- 螢光筆 ----
+
+static void pagesChanged(const std::vector<int>& pages) {
+    for (auto& t : g.tiles)
+        if (std::find(pages.begin(), pages.end(), t.page) != pages.end()) t.stale = true;
+    InvalidateRect(g.view, nullptr, FALSE);
+    updateTitle();
+}
+
+static void clearSelection() {
+    g.anchor = g.caret = {};
+    InvalidateRect(g.view, nullptr, FALSE);
+}
+
+static void highlightSelection(int color) {
+    if (!hasSelection()) return;
+    TextPos a, b;
+    selection(a, b);
+    std::vector<PdfDoc::NewHighlight> items;
+    std::vector<int> pages;
+    for (int p = a.page; p <= b.page; p++) {
+        items.push_back({p, selectionRects(p, a, b)});
+        pages.push_back(p);
+    }
+    clearSelection();
+    if (g.doc->addHighlights(items, kColors[color].rgb)) pagesChanged(pages);
+}
+
+static void highlightArea() {
+    RECT r = areaRect();
+    if (r.right - r.left < S(4) || r.bottom - r.top < S(4)) return;
+    double x1, y1, x2, y2;
+    toPage(g.areaPage, {r.left, r.top}, x1, y1);
+    toPage(g.areaPage, {r.right, r.bottom}, x2, y2);
+    FS_RECTF f{(float)min(x1, x2), (float)max(y1, y2), (float)max(x1, x2), (float)min(y1, y2)};
+    if (g.doc->addHighlights({{g.areaPage, {f}}}, kColors[g.color].rgb)) pagesChanged({g.areaPage});
+}
+
+static void copySelection() {
+    if (!hasSelection()) return;
+    TextPos a, b;
+    selection(a, b);
+    std::wstring s = g.doc->text(a, b);
+    if (!OpenClipboard(g.main)) return;
+    EmptyClipboard();
+    if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (s.size() + 1) * sizeof(wchar_t))) {
+        memcpy(GlobalLock(h), s.c_str(), (s.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(h);
+        if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
+    }
+    CloseClipboard();
+}
+
+// ---- 檔案 ----
+
+struct InputArgs { const wchar_t *title, *prompt; bool password; std::wstring value; };
+
+static INT_PTR CALLBACK inputProc(HWND d, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_INITDIALOG) {
+        auto* a = (InputArgs*)l;
+        SetWindowLongPtrW(d, DWLP_USER, l);
+        SetWindowTextW(d, a->title);
+        SetDlgItemTextW(d, IDC_PROMPT, a->prompt);
+        if (a->password) SendDlgItemMessageW(d, IDC_EDIT, EM_SETPASSWORDCHAR, 0x25CF, 0);
+        SetFocus(GetDlgItem(d, IDC_EDIT));
+        return FALSE;
+    }
+    if (m == WM_COMMAND && (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL)) {
+        wchar_t b[256];
+        GetDlgItemTextW(d, IDC_EDIT, b, 256);
+        ((InputArgs*)GetWindowLongPtrW(d, DWLP_USER))->value = b;
+        EndDialog(d, LOWORD(w) == IDOK);
+        return TRUE;
+    }
+    return FALSE;
+}
+static bool input(InputArgs& a) {
+    return DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_INPUT), g.main, inputProc, (LPARAM)&a) == 1;
+}
+
+static std::wstring baseName(const std::wstring& p) {
+    size_t i = p.find_last_of(L"\\/");
+    return i == std::wstring::npos ? p : p.substr(i + 1);
+}
+
+static void afterReload() {  // 文件重新載入後,頁面內容可能不同,全部重畫
+    dropTiles();
+    clearSelection();
+    updateTitle();
+}
+
+static bool saveTo(const std::wstring& target) {
+    SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    auto r = g.doc->save(target);
+    if (r == PdfDoc::SaveResult::Ok) {
+        g.path = target;
+        g.name = baseName(target);
+    }
+    afterReload();
+    if (r == PdfDoc::SaveResult::WriteFailed)
+        MessageBoxW(g.main, L"無法產生 PDF 檔案,請確認磁碟空間是否足夠。", kTitle, MB_ICONERROR);
+    if (r == PdfDoc::SaveResult::ReplaceFailed)
+        MessageBoxW(g.main, L"無法寫入目標檔案,可能是唯讀或正被其他程式使用。\n\n標記仍保留在畫面上,請用 Ctrl+Shift+S 另存新檔。", kTitle, MB_ICONERROR);
+    return r == PdfDoc::SaveResult::Ok;
+}
+
+static bool saveAs() {
+    if (!g.doc) return false;
+    std::wstring n = g.name;
+    for (auto& c : n)
+        if (c < 32 || wcschr(L"\\/:*?\"<>|", c)) c = L'_';
+    wchar_t f[32768];
+    lstrcpynW(f, n.c_str(), 200);
+    OPENFILENAMEW o{sizeof o};
+    o.hwndOwner = g.main;
+    o.lpstrFilter = L"PDF 檔案 (*.pdf)\0*.pdf\0";
+    o.lpstrFile = f;
+    o.nMaxFile = 32768;
+    o.lpstrDefExt = L"pdf";
+    o.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    return GetSaveFileNameW(&o) && saveTo(f);
+}
+
+static bool save() {
+    if (!g.doc) return false;
+    if (g.path.empty()) return saveAs();
+    return !g.doc->dirty() || saveTo(g.path);
+}
+
+// 有未儲存的標記時詢問;回傳 false 表示使用者取消
+static bool confirmDiscard() {
+    if (!g.doc || !g.doc->dirty()) return true;
+    int r = MessageBoxW(g.main, (L"是否儲存「" + g.name + L"」的標記?").c_str(), kTitle, MB_YESNOCANCEL | MB_ICONQUESTION);
+    return r == IDNO || (r == IDYES && save());
+}
+
+static void openPath(const std::wstring& file, const std::wstring& name, bool temporary) {
+    auto doc = std::make_unique<PdfDoc>();
+    SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    unsigned long e = doc->open(file, "", temporary);
+    for (bool again = false; e == FPDF_ERR_PASSWORD; again = true) {
+        InputArgs a{L"需要密碼", again ? L"密碼不正確,請再試一次:" : L"這份 PDF 受密碼保護,請輸入密碼:", true, {}};
+        if (!input(a)) break;
+        char u[1024] = "";
+        WideCharToMultiByte(CP_UTF8, 0, a.value.c_str(), -1, u, sizeof u, nullptr, nullptr);
+        e = doc->open(file, u, temporary);
+    }
+    if (e != FPDF_ERR_SUCCESS) {
+        if (temporary) DeleteFileW(file.c_str());
+        if (e != FPDF_ERR_PASSWORD)
+            MessageBoxW(g.main, (e == FPDF_ERR_FILE ? L"無法讀取檔案:\n" + name : L"這不是有效的 PDF,或檔案已損毀:\n" + name).c_str(),
+                        kTitle, MB_ICONERROR);
+        return;
+    }
+    g.doc = std::move(doc);
+    g.path = temporary ? L"" : file;
+    g.name = name;
+    g.sx = g.sy = 0;
+    if (g.fit) g.zoom = min(fitZoom(), 1.5);
+    afterReload();
+    layout();
+}
+
+static void openDialog() {
+    if (!confirmDiscard()) return;
+    wchar_t f[32768] = L"";
+    OPENFILENAMEW o{sizeof o};
+    o.hwndOwner = g.main;
+    o.lpstrFilter = L"PDF 檔案 (*.pdf)\0*.pdf\0所有檔案\0*.*\0";
+    o.lpstrFile = f;
+    o.nMaxFile = 32768;
+    o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&o)) openPath(f, baseName(f), false);
+}
+
+// ---- 命令 ----
+
+static void command(int id) {
+    if (id >= ID_COLOR && id < ID_COLOR + kColorCount) {
+        int c = id - ID_COLOR;
+        if (hasSelection()) {
+            g.color = c;
+            highlightSelection(c);
+        } else {
+            g.hlMode = !(g.hlMode && g.color == c);  // 再點一次同色即關閉
+            g.color = c;
+        }
+        refreshToolbar();
+        return;
+    }
+    switch (id) {
+    case ID_OPEN: openDialog(); break;
+    case ID_DRIVE: {
+        DriveFile f;
+        if (!confirmDiscard() || !pickDriveFile(g.main, f)) break;
+        openPath(f.tempPath, f.name, true);
+        break;
+    }
+    case ID_SAVE: save(); break;
+    case ID_SAVEAS: saveAs(); break;
+    case ID_ZOOMOUT: zoomStep(-1, viewCenter()); break;
+    case ID_ZOOMIN: zoomStep(1, viewCenter()); break;
+    case ID_ZOOMTEXT: setZoom(1, false, viewCenter()); break;
+    case ID_FIT: if (g.doc) setZoom(fitZoom(), true, {viewCenter().x, 0}); break;
+    case ID_PAGE: {
+        if (!g.doc) break;
+        std::wstring prompt = L"頁碼(1 - " + std::to_wstring(g.doc->pageCount()) + L"):";
+        InputArgs a{L"前往頁面", prompt.c_str(), false, {}};
+        if (input(a) && _wtoi(a.value.c_str()) > 0) goToPage(_wtoi(a.value.c_str()) - 1);
+        break;
+    }
+    case ID_HIGHLIGHT:
+        if (hasSelection()) highlightSelection(g.color);
+        else g.hlMode = !g.hlMode;
+        refreshToolbar();
+        break;
+    case ID_COPY: copySelection(); break;
+    case ID_UNDO: if (g.doc) pagesChanged(g.doc->undo()); break;
+    case ID_REDO: if (g.doc) pagesChanged(g.doc->redo()); break;
+    case ID_ESCAPE:
+        if (hasSelection()) clearSelection();
+        else g.hlMode = false;
+        refreshToolbar();
+        break;
+    }
+}
+
+// ---- 工具列 ----
+
+static void layoutToolbar() {
+    int x = S(8), h = toolbarH();
+    for (auto& b : g.buttons) {
+        if (!b.id) { x += S(b.width); continue; }  // 間隔
+        b.rc = {x, S(7), x + S(b.width), h - S(7)};
+        x = b.rc.right + S(2);
+    }
+}
+
+static bool enabled(int id) {
+    if (id == ID_OPEN || id == ID_DRIVE) return true;
+    if (id == ID_SAVE) return g.doc && (g.doc->dirty() || g.path.empty());
+    return g.doc != nullptr;
+}
+
+static void paintToolbar(HDC dc) {
+    using namespace Gdiplus;
+    RECT r;
+    GetClientRect(g.main, &r);
+    r.bottom = toolbarH();
+    fill(dc, r, RGB(250, 250, 251));
+    RECT line{0, r.bottom - 1, r.right, r.bottom};
+    fill(dc, line, RGB(210, 212, 217));
+    Graphics gr(dc);
+    gr.SetSmoothingMode(SmoothingModeAntiAlias);
+    SelectObject(dc, g.font);
+    SetBkMode(dc, TRANSPARENT);
+    for (auto& b : g.buttons) {
+        if (!b.id) continue;
+        bool on = enabled(b.id), color = b.id >= ID_COLOR;
+        bool active = g.hlMode && (b.id == ID_HIGHLIGHT || b.id == ID_COLOR + g.color);
+        if (on && (active || g.hover == b.id)) {
+            int d = S(10);
+            GraphicsPath p;
+            Rect q(b.rc.left, b.rc.top, b.rc.right - b.rc.left - 1, b.rc.bottom - b.rc.top - 1);
+            p.AddArc(q.X, q.Y, d, d, 180, 90);
+            p.AddArc(q.GetRight() - d, q.Y, d, d, 270, 90);
+            p.AddArc(q.GetRight() - d, q.GetBottom() - d, d, d, 0, 90);
+            p.AddArc(q.X, q.GetBottom() - d, d, d, 90, 90);
+            p.CloseFigure();
+            SolidBrush br(active ? Gdiplus::Color(255, 212, 226, 250) : Gdiplus::Color(255, 232, 234, 238));
+            gr.FillPath(&br, &p);
+        }
+        if (color) {
+            COLORREF c = kColors[b.id - ID_COLOR].rgb;
+            int d = S(18), x = (b.rc.left + b.rc.right - d) / 2, y = (b.rc.top + b.rc.bottom - d) / 2;
+            SolidBrush br(Gdiplus::Color(on ? 255 : 90, GetRValue(c), GetGValue(c), GetBValue(c)));
+            gr.FillEllipse(&br, x, y, d, d);
+            bool current = b.id == ID_COLOR + g.color;
+            Pen pen(current && on ? Gdiplus::Color(255, 70, 80, 100) : Gdiplus::Color(50, 0, 0, 0), (REAL)S(current && on ? 2 : 1));
+            gr.DrawEllipse(&pen, x, y, d, d);
+            continue;
+        }
+        std::wstring t = b.text;
+        if (b.id == ID_ZOOMTEXT) t = std::to_wstring((int)std::lround(g.zoom * 100)) + L"%";
+        if (b.id == ID_PAGE) t = g.doc ? std::to_wstring(currentPage() + 1) + L" / " + std::to_wstring(g.doc->pageCount()) : L"–";
+        gr.Flush(FlushIntentionSync);
+        SetTextColor(dc, on ? RGB(35, 38, 45) : RGB(170, 173, 180));
+        DrawTextW(dc, t.c_str(), -1, &b.rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
+static int buttonAt(POINT p) {
+    for (auto& b : g.buttons)
+        if (b.id && PtInRect(&b.rc, p) && enabled(b.id)) return b.id;
+    return 0;
+}
+
+// ---- 檢視區 ----
+
+static void dragTo(POINT pt) {
+    if (g.drag == App::Text) {
+        g.caret = textAt(pt);
+    } else {
+        POINT o = pageOrigin(g.areaPage);
+        g.areaTo = {max(0L, min(pt.x - o.x, (LONG)pageW(g.areaPage))), max(0L, min(pt.y - o.y, (LONG)pageH(g.areaPage)))};
+    }
+    InvalidateRect(g.view, nullptr, FALSE);
+}
+
+static void contextMenu(POINT pt) {
+    POINT dev;
+    int p = locate(pt, dev, false);
+    g.menuAnnot = -1;
+    if (p >= 0) {
+        double x, y;
+        toPage(p, dev, x, y);
+        g.menuPage = p;
+        g.menuAnnot = g.doc->highlightAt(p, x, y);
+    }
+    if (g.menuAnnot < 0 && !hasSelection()) return;
+    HMENU m = CreatePopupMenu();
+    if (g.menuAnnot < 0) {
+        AppendMenuW(m, MF_STRING, ID_COPY, L"複製\tCtrl+C");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
+    for (int i = 0; i < kColorCount; i++)
+        AppendMenuW(m, MF_STRING, ID_COLOR + i, (std::wstring(g.menuAnnot < 0 ? L"標記為" : L"改成") + kColors[i].name).c_str());
+    if (g.menuAnnot >= 0) {
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, ID_REMOVE, L"移除標記");
+    }
+    POINT s = pt;
+    ClientToScreen(g.view, &s);
+    int id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, s.x, s.y, 0, g.main, nullptr);
+    DestroyMenu(m);
+    if (!id) return;
+    if (g.menuAnnot < 0) {
+        command(id);
+        return;
+    }
+    if (id == ID_REMOVE) g.doc->remove(g.menuPage, g.menuAnnot);
+    else g.doc->recolor(g.menuPage, g.menuAnnot, kColors[id - ID_COLOR].rgb);
+    pagesChanged({g.menuPage});
+}
+
+static void onScrollBar(int bar, int code) {
+    SCROLLINFO si{sizeof si, SIF_ALL};
+    GetScrollInfo(g.view, bar, &si);
+    int& pos = bar == SB_VERT ? g.sy : g.sx;
+    switch (code) {
+    case SB_LINEUP: pos -= S(48); break;
+    case SB_LINEDOWN: pos += S(48); break;
+    case SB_PAGEUP: pos -= (int)si.nPage * 9 / 10; break;
+    case SB_PAGEDOWN: pos += (int)si.nPage * 9 / 10; break;
+    case SB_THUMBTRACK: case SB_THUMBPOSITION: pos = si.nTrackPos; break;
+    case SB_TOP: pos = 0; break;
+    case SB_BOTTOM: pos = si.nMax; break;
+    default: return;
+    }
+    applyScroll();
+}
+
+static LRESULT CALLBACK viewProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    static int wheelZoom = 0;
+    POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        RECT r;
+        GetClientRect(h, &r);
+        buffered(h, r, paintView);
+        return 0;
+    }
+    case WM_APP: InvalidateRect(h, nullptr, FALSE); return 0;
+    case WM_SIZE:
+        if (g.view) layout();
+        return 0;
+    case WM_VSCROLL: onScrollBar(SB_VERT, LOWORD(w)); return 0;
+    case WM_HSCROLL: onScrollBar(SB_HORZ, LOWORD(w)); return 0;
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL: {
+        int d = GET_WHEEL_DELTA_WPARAM(w);
+        if (m == WM_MOUSEHWHEEL) {
+            scrollBy(MulDiv(d, S(120), WHEEL_DELTA), 0);
+        } else if (GET_KEYSTATE_WPARAM(w) & MK_CONTROL) {
+            ScreenToClient(h, &pt);
+            wheelZoom += d;
+            if (std::abs(wheelZoom) >= WHEEL_DELTA) {
+                zoomStep(wheelZoom, pt);
+                wheelZoom = 0;
+            }
+        } else if (GET_KEYSTATE_WPARAM(w) & MK_SHIFT) {
+            scrollBy(-MulDiv(d, S(120), WHEEL_DELTA), 0);
+        } else {
+            scrollBy(0, -MulDiv(d, S(120), WHEEL_DELTA));
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        SetFocus(g.main);
+        if (!g.doc) return 0;
+        POINT dev;
+        int p = locate(pt, dev, true);
+        if (g.hlMode && g.doc->chars(p).empty()) {  // 掃描頁沒有文字可選,改用框選標記
+            clearSelection();
+            g.drag = App::Area;
+            g.areaPage = p;
+            g.areaFrom = g.areaTo = dev;
+        } else {
+            TextPos t = textAt(pt);
+            if (!(w & MK_SHIFT) || g.anchor.page < 0) g.anchor = t;
+            g.caret = t;
+            g.drag = App::Text;
+        }
+        SetCapture(h);
+        SetTimer(h, 1, 30, nullptr);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK:
+        if (g.doc) {
+            POINT dev;
+            double x, y;
+            int p = locate(pt, dev, true);
+            toPage(p, dev, x, y);
+            if (!g.doc->overText(p, x, y)) return 0;
+            g.doc->wordAt(g.doc->nearest(p, x, y), g.anchor, g.caret);
+            if (g.hlMode) highlightSelection(g.color);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_MOUSEMOVE:
+        if (g.drag) dragTo(pt);
+        return 0;
+    case WM_TIMER: {  // 拖曳到視窗外時自動捲動
+        if (!g.drag) return 0;
+        GetCursorPos(&pt);
+        ScreenToClient(h, &pt);
+        SIZE v = viewSize();
+        int dy = pt.y < 0 ? pt.y : pt.y > v.cy ? pt.y - v.cy : 0;
+        if (dy) {
+            scrollBy(0, max(-S(60), min(S(60), dy / 2 + (dy > 0 ? 1 : -1))));
+            dragTo(pt);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (g.drag) {
+            dragTo(pt);
+            auto mode = g.drag;
+            ReleaseCapture();
+            if (mode == App::Area) highlightArea();
+            else if (g.hlMode) highlightSelection(g.color);
+            else InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        g.drag = App::None;
+        KillTimer(h, 1);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_RBUTTONUP:
+        if (g.doc && !g.drag) contextMenu(pt);
+        return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT) {
+            bool beam = g.doc && g.hlMode;
+            if (g.doc && !beam) {
+                POINT dev;
+                GetCursorPos(&pt);
+                ScreenToClient(h, &pt);
+                int p = locate(pt, dev, false);
+                double x, y;
+                if (p >= 0) {
+                    toPage(p, dev, x, y);
+                    beam = g.doc->overText(p, x, y);
+                }
+            }
+            SetCursor(LoadCursorW(nullptr, beam ? IDC_IBEAM : IDC_ARROW));
+            return TRUE;
+        }
+        break;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+// ---- 主視窗 ----
+
+static bool onKey(WPARAM k) {
+    bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+    int page = viewSize().cy * 9 / 10;
+    if (ctrl) {
+        switch (k) {
+        case 'O': command(ID_OPEN); return true;
+        case 'D': command(ID_DRIVE); return true;
+        case 'S': command(shift ? ID_SAVEAS : ID_SAVE); return true;
+        case 'C': command(ID_COPY); return true;
+        case 'Z': command(shift ? ID_REDO : ID_UNDO); return true;
+        case 'Y': command(ID_REDO); return true;
+        case 'H': command(ID_HIGHLIGHT); return true;
+        case 'G': command(ID_PAGE); return true;
+        case 'W': SendMessageW(g.main, WM_CLOSE, 0, 0); return true;
+        case '0': command(ID_FIT); return true;
+        case '1': command(ID_ZOOMTEXT); return true;
+        case VK_OEM_PLUS: case VK_ADD: command(ID_ZOOMIN); return true;
+        case VK_OEM_MINUS: case VK_SUBTRACT: command(ID_ZOOMOUT); return true;
+        case VK_HOME: goToPage(0); return true;
+        case VK_END: scrollBy(0, g.contentH); return true;
+        }
+        return false;
+    }
+    switch (k) {
+    case VK_UP: scrollBy(0, -S(48)); return true;
+    case VK_DOWN: scrollBy(0, S(48)); return true;
+    case VK_LEFT: scrollBy(-S(48), 0); return true;
+    case VK_RIGHT: scrollBy(S(48), 0); return true;
+    case VK_SPACE: scrollBy(0, shift ? -page : page); return true;
+    case VK_PRIOR: scrollBy(0, -page); return true;
+    case VK_NEXT: scrollBy(0, page); return true;
+    case VK_HOME: goToPage(0); return true;
+    case VK_END: scrollBy(0, g.contentH); return true;
+    case VK_ESCAPE: command(ID_ESCAPE); return true;
+    }
+    return false;
+}
+
+static void setDpi(int dpi) {
+    g.dpi = dpi;
+    NONCLIENTMETRICSW nm{sizeof nm};
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0, dpi);
+    if (g.font) DeleteObject(g.font);
+    g.font = CreateFontIndirectW(&nm.lfMessageFont);
+    layoutToolbar();
+    dropTiles();
+}
+
+static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_CREATE:
+        g.main = h;
+        setDpi(GetDpiForWindow(h));
+        DragAcceptFiles(h, TRUE);
+        g.view = CreateWindowExW(0, L"PDFReaderView", nullptr, WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL, 0, 0, 0, 0, h,
+                                 nullptr, g.inst, nullptr);
+        return 0;
+    case WM_SIZE:
+        if (w == SIZE_MINIMIZED) return 0;
+        if (g.doc && g.fit) {
+            double z = min(fitZoom(), max(1.5, g.zoom));
+            if (z != g.zoom) setZoom(z, true, {0, 0});
+        }
+        MoveWindow(g.view, 0, toolbarH(), LOWORD(l), max(0, HIWORD(l) - toolbarH()), TRUE);
+        return 0;
+    case WM_DPICHANGED: {
+        setDpi(HIWORD(w));
+        auto* r = (RECT*)l;
+        SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        layout();
+        return 0;
+    }
+    case WM_GETMINMAXINFO:
+        if (!g.buttons.empty() && g.main) ((MINMAXINFO*)l)->ptMinTrackSize = {g.buttons.back().rc.right + S(26), S(320)};
+        return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        RECT r;
+        GetClientRect(h, &r);
+        r.bottom = toolbarH();
+        buffered(h, r, paintToolbar);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        int b = buttonAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+        if (b != g.hover) {
+            g.hover = b;
+            refreshToolbar();
+        }
+        TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0};
+        TrackMouseEvent(&t);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g.hover = 0;
+        refreshToolbar();
+        return 0;
+    case WM_LBUTTONDOWN: g.pressed = buttonAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)}); return 0;
+    case WM_LBUTTONUP: {
+        int b = buttonAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)}), was = g.pressed;
+        g.pressed = 0;
+        if (b && b == was) command(b);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (!g.drag && onKey(w)) return 0;
+        break;
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL: return SendMessageW(g.view, m, w, l);
+    case WM_DROPFILES: {
+        wchar_t f[32768];
+        UINT n = DragQueryFileW((HDROP)w, 0, f, 32768);
+        DragFinish((HDROP)w);
+        SetForegroundWindow(h);
+        if (n && confirmDiscard()) openPath(f, baseName(f), false);
+        return 0;
+    }
+    case WM_CLOSE:
+        if (confirmDiscard()) DestroyWindow(h);
+        return 0;
+    case WM_QUERYENDSESSION: return confirmDiscard();
+    case WM_DESTROY:
+        g.doc.reset();  // 需在 PDFium 結束前釋放
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    g.inst = inst;
+    INITCOMMONCONTROLSEX ic{sizeof ic, ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&ic);
+    Gdiplus::GdiplusStartupInput gi;
+    ULONG_PTR gt;
+    Gdiplus::GdiplusStartup(&gt, &gi, nullptr);
+    FPDF_InitLibrary();
+
+    g.buttons = {{ID_OPEN, L"開啟", 52, {}}, {ID_DRIVE, L"Google 雲端", 96, {}}, {ID_SAVE, L"儲存", 52, {}}, {0, L"", 12, {}},
+                 {ID_ZOOMOUT, L"−", 30, {}}, {ID_ZOOMTEXT, L"", 54, {}}, {ID_ZOOMIN, L"+", 30, {}}, {ID_FIT, L"符合寬度", 76, {}},
+                 {ID_PAGE, L"", 86, {}}, {0, L"", 12, {}}, {ID_HIGHLIGHT, L"螢光筆", 64, {}}};
+    for (int i = 0; i < kColorCount; i++) g.buttons.push_back({ID_COLOR + i, L"", 30, {}});
+
+    WNDCLASSEXW c{sizeof c};
+    c.hInstance = inst;
+    c.lpfnWndProc = mainProc;
+    c.lpszClassName = L"PDFReaderMain";
+    c.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
+    c.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassExW(&c);
+    c.lpfnWndProc = viewProc;
+    c.lpszClassName = L"PDFReaderView";
+    c.style = CS_DBLCLKS;
+    c.hCursor = nullptr;
+    RegisterClassExW(&c);
+
+    int dpi = GetDpiForSystem();
+    HWND h = CreateWindowExW(0, L"PDFReaderMain", kTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
+                             MulDiv(980, dpi, 96), MulDiv(860, dpi, 96), nullptr, nullptr, inst, nullptr);
+    ShowWindow(h, show);
+
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        if (argc > 1) openPath(argv[1], baseName(argv[1]), false);
+        LocalFree(argv);
+    }
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    dropTiles();
+    FPDF_DestroyLibrary();
+    Gdiplus::GdiplusShutdown(gt);
+    return (int)msg.wParam;
+}
