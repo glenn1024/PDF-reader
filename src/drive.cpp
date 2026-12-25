@@ -1,13 +1,13 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "drive.h"
+#include "net.h"
 #include "pdf.h"
 #include "resource.h"
 #include <bcrypt.h>
 #include <commctrl.h>
 #include <shellapi.h>
 #include <wincrypt.h>
-#include <winhttp.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -30,20 +30,6 @@
 namespace {
 
 // ---- 小工具 ----
-
-std::wstring widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w(n, 0);
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
-    return w;
-}
-
-std::string narrow(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string s(n, 0);
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
-    return s;
-}
 
 std::string urlEncode(const std::string& s) {
     static const char* hex = "0123456789ABCDEF";
@@ -90,121 +76,11 @@ std::string randomToken() {
 }
 
 std::string sha256url(const std::string& s) {
-    unsigned char h[32] = {};
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
-        if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
-            BCryptHashData(hash, (PUCHAR)s.data(), (ULONG)s.size(), 0);
-            BCryptFinishHash(hash, h, sizeof h, 0);
-            BCryptDestroyHash(hash);
-        }
-        BCryptCloseAlgorithmProvider(alg, 0);
-    }
-    return base64url(h, sizeof h);
+    Hash h(BCRYPT_SHA256_ALGORITHM);
+    h.add(s.data(), (DWORD)s.size());
+    std::vector<unsigned char> d = h.digest();
+    return base64url(d.data(), d.size());
 }
-
-// Drive 以 MD5 標示檔案內容,用來判斷雲端版本是否被改過
-class Md5 {
-public:
-    Md5() {
-        if (BCryptOpenAlgorithmProvider(&alg_, BCRYPT_MD5_ALGORITHM, nullptr, 0) == 0)
-            BCryptCreateHash(alg_, &hash_, nullptr, 0, nullptr, 0, 0);
-    }
-    ~Md5() {
-        if (hash_) BCryptDestroyHash(hash_);
-        if (alg_) BCryptCloseAlgorithmProvider(alg_, 0);
-    }
-    Md5(const Md5&) = delete;
-    Md5& operator=(const Md5&) = delete;
-    void add(const char* d, DWORD n) { if (hash_) BCryptHashData(hash_, (PUCHAR)d, n, 0); }
-    std::string hex() {
-        unsigned char h[16] = {};
-        if (!hash_ || BCryptFinishHash(hash_, h, sizeof h, 0) != 0) return {};
-        std::string o;
-        for (unsigned char c : h) (o += "0123456789abcdef"[c >> 4]) += "0123456789abcdef"[c & 15];
-        return o;
-    }
-
-private:
-    BCRYPT_ALG_HANDLE alg_ = nullptr;
-    BCRYPT_HASH_HANDLE hash_ = nullptr;
-};
-
-// ---- 最小 JSON 解析器(只需物件、陣列、字串,其餘值以原文保存)----
-
-struct Json {
-    std::string str;
-    std::vector<std::pair<std::string, Json>> obj;
-    std::vector<Json> arr;
-    const Json& operator[](const char* k) const {
-        static const Json none;
-        for (auto& p : obj)
-            if (p.first == k) return p.second;
-        return none;
-    }
-};
-
-class JsonParser {
-public:
-    explicit JsonParser(const std::string& s) : p_(s.c_str()) {}
-    Json parse(int depth = 0) {
-        Json j;
-        skip();
-        if (depth > 32) return j;
-        if (*p_ == '{') {
-            for (p_++; skip(), *p_ == '"';) {
-                std::string k = string();
-                skip();
-                if (*p_ != ':') break;
-                p_++;
-                j.obj.emplace_back(std::move(k), parse(depth + 1));
-                if (!comma()) break;
-            }
-            if (*p_ == '}') p_++;
-        } else if (*p_ == '[') {
-            for (p_++; skip(), *p_ && *p_ != ']';) {
-                j.arr.push_back(parse(depth + 1));
-                if (!comma()) break;
-            }
-            if (*p_ == ']') p_++;
-        } else if (*p_ == '"') {
-            j.str = string();
-        } else {
-            while (*p_ && !strchr(",]} \r\n\t", *p_)) j.str += *p_++;
-        }
-        return j;
-    }
-
-private:
-    const char* p_;
-    void skip() { while (*p_ && strchr(" \r\n\t", *p_)) p_++; }
-    bool comma() { skip(); return *p_ == ',' ? (p_++, true) : false; }
-    unsigned hex4() {
-        unsigned v = 0;
-        for (int i = 0; i < 4 && isxdigit((unsigned char)*p_); i++, p_++)
-            v = v * 16 + (*p_ <= '9' ? *p_ - '0' : (*p_ | 32) - 'a' + 10);
-        return v;
-    }
-    std::string string() {
-        std::string o;
-        for (p_++; *p_ && *p_ != '"';) {
-            if (*p_ != '\\') { o += *p_++; continue; }
-            char c = *++p_;
-            if (!c) break;
-            p_++;
-            if (c == 'u') {
-                std::wstring w(1, (wchar_t)hex4());
-                if (w[0] >= 0xD800 && w[0] < 0xDC00 && p_[0] == '\\' && p_[1] == 'u') { p_ += 2; w += (wchar_t)hex4(); }
-                o += narrow(w);
-            } else {
-                o += c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c == 'b' ? '\b' : c == 'f' ? '\f' : c;
-            }
-        }
-        if (*p_) p_++;
-        return o;
-    }
-};
 
 // ---- 設定:以 DPAPI 加密後存在登錄檔 ----
 
@@ -234,83 +110,6 @@ std::string loadSecret(const wchar_t* name) {
     return s;
 }
 
-// ---- HTTP ----
-
-using Cancel = std::shared_ptr<std::atomic<bool>>;
-using Sink = std::function<bool(const char*, DWORD)>;
-
-struct HInternet {
-    HINTERNET h;
-    ~HInternet() { if (h) WinHttpCloseHandle(h); }
-    operator HINTERNET() const { return h; }
-};
-
-struct Request {
-    std::string url, bearer;
-    const wchar_t* method = L"GET";
-    const wchar_t* type = nullptr;          // Content-Type
-    std::string body;
-    HANDLE file = INVALID_HANDLE_VALUE;     // 有效時以檔案內容作為本文
-    DWORD fileSize = 0;
-    std::function<void(DWORD)> sent;        // 已上傳的位元組數
-    std::string* location = nullptr;        // 接收 Location 標頭
-};
-
-// 回傳 HTTP 狀態碼;連線失敗或傳輸中斷回傳 0。只有 200 的內容才交給 sink。
-int http(const Request& q, const Cancel& cancel, const Sink& sink) {
-    std::wstring u = widen(q.url);
-    URL_COMPONENTS c{sizeof c};
-    c.dwHostNameLength = c.dwUrlPathLength = c.dwExtraInfoLength = (DWORD)-1;
-    if (!WinHttpCrackUrl(u.c_str(), 0, 0, &c)) return 0;
-    HInternet s{WinHttpOpen(L"PDFReader/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0)};
-    if (!s) return 0;
-    bool upload = q.file != INVALID_HANDLE_VALUE;
-    WinHttpSetTimeouts(s, 15000, 15000, upload ? 120000 : 30000, upload ? 120000 : 30000);
-    HInternet con{WinHttpConnect(s, std::wstring(c.lpszHostName, c.dwHostNameLength).c_str(), c.nPort, 0)};
-    if (!con) return 0;
-    HInternet r{WinHttpOpenRequest(con, q.method, c.lpszUrlPath, nullptr, nullptr, nullptr,
-                                   c.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0)};
-    if (!r) return 0;
-    std::wstring h;
-    if (!q.bearer.empty()) h += L"Authorization: Bearer " + widen(q.bearer) + L"\r\n";
-    if (q.type) h += std::wstring(L"Content-Type: ") + q.type + L"\r\n";
-    DWORD len = (DWORD)q.body.size();
-    if (!WinHttpSendRequest(r, h.empty() ? nullptr : h.c_str(), h.empty() ? 0 : (DWORD)-1,
-                            len ? (void*)q.body.data() : nullptr, len, upload ? q.fileSize : len, 0))
-        return 0;
-    std::vector<char> buf(64 * 1024);
-    for (DWORD total = 0; upload && total < q.fileSize;) {
-        DWORD got = 0, put = 0;
-        if (*cancel || !ReadFile(q.file, buf.data(), std::min((DWORD)buf.size(), q.fileSize - total), &got, nullptr) || !got ||
-            !WinHttpWriteData(r, buf.data(), got, &put) || put != got)
-            return 0;
-        total += got;
-        if (q.sent) q.sent(total);
-    }
-    if (!WinHttpReceiveResponse(r, nullptr)) return 0;
-    DWORD status = 0, n = sizeof status;
-    WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &n, nullptr);
-    if (status != 200) return (int)status;
-    if (q.location) {
-        wchar_t loc[4096];
-        n = sizeof loc;
-        if (WinHttpQueryHeaders(r, WINHTTP_QUERY_LOCATION, nullptr, loc, &n, nullptr)) *q.location = narrow(loc);
-    }
-    for (;;) {
-        DWORD got = 0;
-        if (*cancel || !WinHttpReadData(r, buf.data(), (DWORD)buf.size(), &got)) return 0;
-        if (!got) return 200;
-        if (!sink(buf.data(), got)) return 0;
-    }
-}
-
-int httpJson(const Request& q, const Cancel& cancel, Json& out) {
-    std::string body;
-    int st = http(q, cancel, [&](const char* d, DWORD n) { body.append(d, n); return body.size() < (16u << 20); });
-    if (st == 200) out = JsonParser(body).parse();
-    return st;
-}
-
 int postToken(const std::string& form, const Cancel& cancel, Json& out) {
     Request q;
     q.url = TOKEN_URL;
@@ -320,12 +119,6 @@ int postToken(const std::string& form, const Cancel& cancel, Json& out) {
     return httpJson(q, cancel, out);
 }
 
-Request get(const std::string& url, const std::string& bearer) {
-    Request q;
-    q.url = url;
-    q.bearer = bearer;
-    return q;
-}
 
 // ---- 登入 ----
 
@@ -523,7 +316,7 @@ void runDownload(Job& job, Result& r) {
         HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
         if (f == INVALID_HANDLE_VALUE) return 0;
         ULONGLONG total = 0;
-        Md5 md5;
+        Hash md5(BCRYPT_MD5_ALGORITHM);
         int s = http(get(url, t), job.cancel, [&](const char* d, DWORD n) {
             DWORD w = 0;
             md5.add(d, n);

@@ -3,6 +3,7 @@
 #include <fpdf_transformpage.h>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 static int fails = 0;
 #define CHECK(x) do { if (!(x)) { printf("FAIL %d: %s\n", __LINE__, #x); fails++; } } while (0)
@@ -45,7 +46,7 @@ static COLORREF pixel(PdfDoc& d, int page, int x, int y) {  // 頁面座標
     return c;
 }
 
-int main(int argc, char**) {
+int main(int argc, char** argv) {
     FPDF_InitLibrary();
     std::wstring path = L"測試 sample.pdf";
     makeSample(path);
@@ -107,6 +108,49 @@ int main(int argc, char**) {
         PdfDoc d;
         CHECK(d.open(L"nope.pdf", "", false) == FPDF_ERR_FILE);
         CHECK(d.open(path, "", false) == FPDF_ERR_SUCCESS && FPDFPage_GetAnnotCount(d.page(5)) == 0);
+    }
+    {   // 書籤:新增、改名、與標記一起存檔、移除
+        PdfDoc d;
+        CHECK(d.open(path, "", false) == FPDF_ERR_SUCCESS && d.outline().empty() && d.bookmarks().empty());
+        d.toggleBookmark(7);
+        d.toggleBookmark(2);
+        CHECK(d.dirty() && d.bookmarks().size() == 2 && d.bookmarks()[0].page == 2);
+        d.renameBookmark(0, L"重點 (A) \\ <b> \U0001F600");
+        d.addHighlights({{6, {{72, 700, 200, 680}}}}, Y);
+        CHECK(d.save(path) == PdfDoc::SaveResult::Ok && !d.dirty());
+        CHECK(d.bookmarks().size() == 2 && d.bookmarks()[0].title == L"重點 (A) \\ <b> \U0001F600" && d.bookmarks()[1].page == 7);
+        CHECK(FPDFPage_GetAnnotCount(d.page(6)) == 1 && d.outline().empty());
+        d.toggleBookmark(11);
+        d.toggleBookmark(2);
+        CHECK(d.save(path) == PdfDoc::SaveResult::Ok);
+        CHECK(d.bookmarks().size() == 2 && d.bookmarks()[0].page == 7 && d.bookmarks()[1].page == 11);
+        d.toggleBookmark(7);
+        d.toggleBookmark(11);
+        CHECK(d.save(path) == PdfDoc::SaveResult::Ok && d.bookmarks().empty() && d.outline().empty());
+        d.toggleBookmark(0);
+        CHECK(d.save(path) == PdfDoc::SaveResult::Ok && d.bookmarks().size() == 1);
+        d.toggleBookmark(0);
+        d.toggleBookmark(0);  // 名稱與頁碼相同,視為沒有變更
+        CHECK(!d.dirty());
+    }
+    for (int i = 1; i < argc; i++) {  // 外部檔案:加上再移除書籤後,原有目錄必須完全相同
+        std::wstring f(argv[i], argv[i] + strlen(argv[i]));
+        if (f == L"keep") continue;
+        PdfDoc d;
+        CHECK(d.open(f, "", false) == FPDF_ERR_SUCCESS);
+        auto same = [](const std::vector<OutlineItem>& a, const std::vector<OutlineItem>& b) {
+            bool ok = a.size() == b.size();
+            for (size_t k = 0; ok && k < a.size(); k++) ok = a[k].title == b[k].title && a[k].depth == b[k].depth && a[k].page == b[k].page;
+            return ok;
+        };
+        auto before = d.outline();
+        printf("%s: %d outline items, %d pages\n", argv[i], (int)before.size(), d.pageCount());
+        d.toggleBookmark(d.pageCount() - 1);
+        auto r = d.save(f + L".out.pdf");
+        CHECK(r == PdfDoc::SaveResult::Ok && d.bookmarks().size() == 1 && same(before, d.outline()));
+        CHECK(d.save(f + L".marked.pdf") == PdfDoc::SaveResult::Ok);
+        d.toggleBookmark(d.pageCount() - 1);
+        CHECK(d.save(f + L".out.pdf") == PdfDoc::SaveResult::Ok && d.bookmarks().empty() && same(before, d.outline()));
     }
     if (argc < 2) { DeleteFileW(path.c_str()); DeleteFileW(L"copy.pdf"); }
     FPDF_DestroyLibrary();

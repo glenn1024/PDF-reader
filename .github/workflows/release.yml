@@ -35,7 +35,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq g++-mingw-w64-x86-64 nsis
       - name: Build
         run: |
-          cmake -B build -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake -DBUILD_TESTS=ON
+          cmake -B build -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake -DBUILD_TESTS=ON -DAPP_VERSION="$VERSION"
           cmake --build build -j4
       - name: Package
         run: installer/package.sh "$VERSION" build out
@@ -79,8 +79,17 @@ jobs:
           if ($app.HasExited) { throw "app exited with $($app.ExitCode)" }
           if ($app.MainWindowTitle -notlike 'copy.pdf*') { throw "unexpected title '$($app.MainWindowTitle)'" }
           Write-Host "Opened: $($app.MainWindowTitle), $([int]($app.WorkingSet64 / 1MB)) MB"
+          # 模擬程式內更新:安裝程式要等舊視窗關閉,完成後重新開啟程式
+          $up = Start-Process $setup '/S /UPDATE' -PassThru
+          Start-Sleep 2
+          if ($up.HasExited) { throw 'updater did not wait for the running app' }
           [void]$app.CloseMainWindow()
           if (-not $app.WaitForExit(10000)) { throw 'app did not close' }
+          if (-not $up.WaitForExit(60000)) { throw 'updater did not finish' }
+          foreach ($i in 1..20) { Start-Sleep 1; $app = Get-Process PDFReader -ErrorAction SilentlyContinue; if ($app -and $app.MainWindowHandle -ne 0) { break } }
+          if (-not $app) { throw 'app was not restarted after update' }
+          [void]$app.CloseMainWindow()
+          if (-not $app.WaitForExit(10000)) { throw 'restarted app did not close' }
           # 解除安裝程式會複製自己到暫存資料夾再執行,因此要輪詢結果
           Start-Process "$dir\Uninstall.exe" /S -Wait
           foreach ($i in 1..20) { if (-not (Test-Path $dir)) { break }; Start-Sleep 1 }

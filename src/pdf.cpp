@@ -1,6 +1,7 @@
 #include "pdf.h"
 #include <algorithm>
 #include <cmath>
+#include <fpdf_signature.h>
 
 static int readBlock(void* param, unsigned long pos, unsigned char* buf, unsigned long size) {
     OVERLAPPED ov{};
@@ -70,7 +71,73 @@ unsigned long PdfDoc::open(const std::wstring& path, const std::string& password
     backing_ = path;
     password_ = password;
     temporary_ = temporary;
+    readOutline();
     return FPDF_ERR_SUCCESS;
+}
+
+// ---- 目錄與書籤 ----
+
+void PdfDoc::readOutline() {
+    outline_.clear();
+    bookmarks_.clear();
+    groupIndex_ = -1;
+    std::set<FPDF_BOOKMARK> seen;  // 損壞的檔案可能有循環參照
+    struct Frame { FPDF_BOOKMARK item; int depth; };
+    std::vector<Frame> stack;
+    if (FPDF_BOOKMARK first = FPDFBookmark_GetFirstChild(doc_, nullptr)) stack.push_back({first, 0});
+    int topIndex = 0;
+    bool inGroup = false;
+    while (!stack.empty() && seen.size() < 50000) {
+        Frame f = stack.back();
+        stack.pop_back();
+        if (!seen.insert(f.item).second) continue;
+        std::vector<unsigned short> buf(FPDFBookmark_GetTitle(f.item, nullptr, 0) / 2 + 1);
+        FPDFBookmark_GetTitle(f.item, buf.data(), (unsigned long)buf.size() * 2);
+        std::wstring title((const wchar_t*)buf.data());
+        for (auto& c : title)
+            if (c < 32) c = L' ';
+
+        FPDF_DEST dest = FPDFBookmark_GetDest(doc_, f.item);
+        if (!dest) {
+            FPDF_ACTION act = FPDFBookmark_GetAction(f.item);
+            if (act && FPDFAction_GetType(act) == PDFACTION_GOTO) dest = FPDFAction_GetDest(doc_, act);
+        }
+        int page = dest ? FPDFDest_GetDestPageIndex(doc_, dest) : -1;
+        if (page >= pageCount()) page = -1;
+        FPDF_BOOL hasX = 0, hasY = 0, hasZoom = 0;
+        float x = 0, y = 0, zoom = 0;
+        if (page >= 0) FPDFDest_GetLocationInPage(dest, &hasX, &hasY, &hasZoom, &x, &y, &zoom);
+
+        if (f.depth == 0) {
+            inGroup = groupIndex_ < 0 && title == kBookmarkGroup;
+            if (inGroup) groupIndex_ = topIndex;
+            topIndex++;
+        }
+        if (!inGroup) outline_.push_back({title, f.depth, page, hasX ? x : NAN, hasY ? y : NAN});
+        else if (f.depth == 1 && page >= 0 && bookmarkAt(page) < 0) bookmarks_.push_back({page, title});
+
+        if (FPDF_BOOKMARK next = FPDFBookmark_GetNextSibling(doc_, f.item)) stack.push_back({next, f.depth});
+        if (FPDF_BOOKMARK child = FPDFBookmark_GetFirstChild(doc_, f.item))
+            if (f.depth < 32) stack.push_back({child, f.depth + 1});
+    }
+    std::sort(bookmarks_.begin(), bookmarks_.end(), [](auto& a, auto& b) { return a.page < b.page; });
+    savedBookmarks_ = bookmarks_;
+}
+
+int PdfDoc::bookmarkAt(int page) const {
+    for (size_t i = 0; i < bookmarks_.size(); i++)
+        if (bookmarks_[i].page == page) return (int)i;
+    return -1;
+}
+
+void PdfDoc::toggleBookmark(int page) {
+    int i = bookmarkAt(page);
+    if (i >= 0) {
+        bookmarks_.erase(bookmarks_.begin() + i);
+        return;
+    }
+    auto at = std::find_if(bookmarks_.begin(), bookmarks_.end(), [&](auto& b) { return b.page > page; });
+    bookmarks_.insert(at, {page, L"第 " + std::to_wstring(page + 1) + L" 頁"});
 }
 
 PdfDoc::Page& PdfDoc::load(int i) {
@@ -349,7 +416,7 @@ static int writeBlock(FPDF_FILEWRITE* self, const void* data, unsigned long size
     return WriteFile(static_cast<Writer*>(self)->h, data, size, &done, nullptr) && done == size;
 }
 
-bool PdfDoc::write(const std::wstring& path, FPDF_DWORD flags) {
+bool PdfDoc::write(const std::wstring& path, FPDF_DWORD flags, bool withBookmarks) {
     Writer w;
     w.version = 1;
     w.WriteBlock = writeBlock;
@@ -358,9 +425,10 @@ bool PdfDoc::write(const std::wstring& path, FPDF_DWORD flags) {
     bool ok = FPDF_SaveAsCopy(doc_, &w, flags);
     ok = FlushFileBuffers(w.h) && ok;
     CloseHandle(w.h);
-    if (!ok) return false;
+    if (!ok || (withBookmarks && !writeBookmarks(path, bookmarks_, groupIndex_))) return false;
     PdfDoc check;  // 覆寫原檔之前,先確認寫出的檔案能正常開啟
-    return check.open(path, password_, false) == FPDF_ERR_SUCCESS && check.pageCount() == pageCount();
+    return check.open(path, password_, false) == FPDF_ERR_SUCCESS && check.pageCount() == pageCount() &&
+           (!withBookmarks || (check.bookmarks_ == bookmarks_ && check.outline_.size() == outline_.size()));
 }
 
 PdfDoc::SaveResult PdfDoc::save(const std::wstring& target, bool temporary) {
@@ -369,9 +437,13 @@ PdfDoc::SaveResult PdfDoc::save(const std::wstring& target, bool temporary) {
     forceDirty_ = wasDirty;
     std::wstring tmp = tempPdfPath();
     // 優先採用增量存檔:原始內容不動,只在檔尾附加註解
-    if (!write(tmp, FPDF_INCREMENTAL) && !write(tmp, FPDF_NO_INCREMENTAL)) {
+    bool marks = bookmarks_ != savedBookmarks_;
+    bool ok = write(tmp, FPDF_INCREMENTAL, marks);
+    // 重寫整份檔案會讓數位簽章失效,因此有簽章時只接受增量存檔
+    if (!ok && FPDF_GetSignatureCount(doc_) <= 0) ok = write(tmp, FPDF_NO_INCREMENTAL, marks);
+    if (!ok) {
         DeleteFileW(tmp.c_str());
-        return SaveResult::WriteFailed;
+        return marks ? SaveResult::BookmarksFailed : SaveResult::WriteFailed;
     }
     std::wstring oldBacking = backing_;
     std::string pw = password_;

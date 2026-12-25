@@ -11,6 +11,7 @@ Unicode true
 !endif
 !include MUI2.nsh
 !include LogicLib.nsh
+!include FileFunc.nsh
 !include x64.nsh
 !include WinVer.nsh
 
@@ -42,24 +43,34 @@ VIAddVersionKey /LANG=0 "LegalCopyright" ""
 !insertmacro MUI_LANGUAGE "TradChinese"
 
 ; 程式執行中時檔案無法取代,請使用者先自行關閉(可能有未儲存的標記)
+Var Update  ; 由程式內的「檢查更新」啟動時為 1
+
 !macro WaitClosed
+  ${If} $Update == 1  ; 等待剛才的視窗結束,最多 15 秒
+    ${For} $1 1 60
+      FindWindow $0 "PDFReaderMain"
+      ${If} $0 == 0
+        ${ExitFor}
+      ${EndIf}
+      Sleep 250
+    ${Next}
+    Sleep 500
+  ${EndIf}
   ${Do}
     FindWindow $0 "PDFReaderMain"
     ${If} $0 == 0
       ${ExitDo}
+    ${EndIf}
+    ${If} $Update == 1  ; 靜默模式下仍要顯示,因此不加 /SD
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "還有其他 PDF Reader 視窗開著,請先儲存並關閉後再按「重試」繼續更新。" IDRETRY +2
+      Abort
+      ${Continue}
     ${EndIf}
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "PDF Reader 正在執行,請先儲存並關閉後再繼續。" /SD IDCANCEL IDRETRY +2
     Abort
   ${Loop}
 !macroend
 
-Function .onInit
-  ${IfNot} ${RunningX64}
-  ${OrIfNot} ${AtLeastWin10}
-    MessageBox MB_ICONSTOP "需要 64 位元的 Windows 10 或 Windows 11。" /SD IDOK
-    Abort
-  ${EndIf}
-FunctionEnd
 
 Section "PDF Reader" SecMain
   SectionIn RO
@@ -99,6 +110,27 @@ SectionEnd
 Section "桌面捷徑" SecDesktop
   CreateShortcut "$DESKTOP\PDF Reader.lnk" "$INSTDIR\PDFReader.exe"
 SectionEnd
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+  ${OrIfNot} ${AtLeastWin10}
+    MessageBox MB_ICONSTOP "需要 64 位元的 Windows 10 或 Windows 11。" /SD IDOK
+    Abort
+  ${EndIf}
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    StrCpy $Update 1
+    SectionSetFlags ${SecDesktop} 0  ; 更新時不重新建立使用者已刪除的桌面捷徑
+  ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+  ${If} $Update == 1
+    Exec '"$INSTDIR\PDFReader.exe"'
+  ${EndIf}
+FunctionEnd
 
 Section "Uninstall"
   !insertmacro WaitClosed

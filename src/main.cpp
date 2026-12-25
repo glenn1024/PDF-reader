@@ -13,6 +13,8 @@ using std::min;
 #include "drive.h"
 #include "pdf.h"
 #include "resource.h"
+#include "update.h"
+#include <uxtheme.h>
 
 static const wchar_t* kTitle = L"PDF Reader";
 constexpr int kTile = 1024;                       // 每塊點陣圖的邊長(像素)
@@ -26,7 +28,8 @@ constexpr int kColorCount = 5;
 
 enum Cmd {
     ID_OPEN = 1, ID_DRIVE, ID_SAVE, ID_SAVEAS, ID_ZOOMOUT, ID_ZOOMTEXT, ID_ZOOMIN, ID_FIT, ID_PAGE, ID_HIGHLIGHT,
-    ID_COPY, ID_UNDO, ID_REDO, ID_REMOVE, ID_ESCAPE, ID_COLOR = 100
+    ID_COPY, ID_UNDO, ID_REDO, ID_REMOVE, ID_ESCAPE, ID_SIDEBAR, ID_BOOKMARK, ID_UPDATE,
+    ID_COLOR = 100
 };
 
 struct Tile {
@@ -45,7 +48,7 @@ struct Button {
 
 static struct App {
     HINSTANCE inst;
-    HWND main, view;
+    HWND main, view, tree;
     HFONT font = nullptr;
     int dpi = 96;
 
@@ -69,10 +72,21 @@ static struct App {
 
     std::vector<Button> buttons;
     int hover = 0, pressed = 0;
+
+    bool sidebar = false, resizing = false;
+    int sideWidth = 240;  // 以 96 DPI 為準
+    HTREEITEM treeMarks = nullptr;
 } g;
 
 static int S(int v) { return MulDiv(v, g.dpi, 96); }
 static int toolbarH() { return S(44); }
+static int splitterW() { return S(5); }
+static int sidebarW() {  // 含分隔線;未顯示時為 0
+    if (!g.sidebar || !g.doc) return 0;
+    RECT r;
+    GetClientRect(g.main, &r);
+    return max(S(120), min(S(g.sideWidth), (int)r.right / 2)) + splitterW();
+}
 
 // ---- 版面 ----
 
@@ -151,7 +165,7 @@ static double fitZoom() {
     // 固定扣除捲軸寬度,避免捲軸出現與否造成來回縮放
     RECT r;
     GetClientRect(g.main, &r);
-    int avail = r.right - 2 * S(12) - GetSystemMetricsForDpi(SM_CXVSCROLL, g.dpi);
+    int avail = r.right - sidebarW() - 2 * S(12) - GetSystemMetricsForDpi(SM_CXVSCROLL, g.dpi);
     return max(kMinZoom, min(kMaxZoom, avail * 72.0 / g.dpi / w));
 }
 
@@ -229,6 +243,19 @@ static TextPos textAt(POINT pt) {
     double x, y;
     toPage(p, dev, x, y);
     return g.doc->nearest(p, x, y);
+}
+
+static void goToItem(const OutlineItem& it) {
+    if (it.page < 0) return;
+    if (std::isnan(it.y)) {
+        goToPage(it.page);
+        return;
+    }
+    FPDF_PAGE p = g.doc->page(it.page);
+    int x = 0, y = 0;
+    FPDF_PageToDevice(p, 0, 0, pageW(it.page), pageH(it.page), 0, std::isnan(it.x) ? 0 : it.x, it.y, &x, &y);
+    g.sy = g.top[it.page] + max(0, min(y, pageH(it.page))) - S(12);
+    applyScroll();
 }
 
 // ---- 繪製 ----
@@ -351,6 +378,15 @@ static void paintView(HDC dc) {
             OffsetRect(&r, o.x, o.y);
             tint(dc, r, selColor, 130);
         }
+        if (g.doc->bookmarkAt(p) >= 0) {  // 頁面右上角的書籤緞帶
+            using namespace Gdiplus;
+            Graphics gr(dc);
+            gr.SetSmoothingMode(SmoothingModeAntiAlias);
+            int l = o.x + w - S(40), t = max((int)o.y, -S(2)), rw = S(16), rh = S(26);
+            Point pts[] = {{l, t}, {l + rw, t}, {l + rw, t + rh}, {l + rw / 2, t + rh - S(7)}, {l, t + rh}};
+            SolidBrush br(Gdiplus::Color(235, 220, 60, 60));
+            if (t < o.y + h - rh) gr.FillPolygon(&br, pts, 5);
+        }
     }
     DeleteDC(mem);
     trimTiles(visible);
@@ -435,6 +471,8 @@ static INT_PTR CALLBACK inputProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         SetWindowTextW(d, a->title);
         SetDlgItemTextW(d, IDC_PROMPT, a->prompt);
         if (a->password) SendDlgItemMessageW(d, IDC_EDIT, EM_SETPASSWORDCHAR, 0x25CF, 0);
+        SetDlgItemTextW(d, IDC_EDIT, a->value.c_str());
+        SendDlgItemMessageW(d, IDC_EDIT, EM_SETSEL, 0, -1);
         SetFocus(GetDlgItem(d, IDC_EDIT));
         return FALSE;
     }
@@ -462,6 +500,14 @@ static void afterReload() {  // 文件重新載入後,頁面內容可能不同,�
     updateTitle();
 }
 
+static void reportSave(PdfDoc::SaveResult r) {
+    if (r == PdfDoc::SaveResult::WriteFailed)
+        MessageBoxW(g.main, L"無法產生 PDF 檔案,請確認磁碟空間是否足夠。", kTitle, MB_ICONERROR);
+    if (r == PdfDoc::SaveResult::BookmarksFailed)
+        MessageBoxW(g.main, L"無法把書籤寫進這份 PDF(可能是檔案結構特殊、有數位簽章,或磁碟空間不足),原檔沒有變動。\n\n"
+                            L"若要先保存螢光筆標記,請把書籤改回原狀後再儲存。", kTitle, MB_ICONERROR);
+}
+
 static bool saveTo(const std::wstring& target) {
     SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     auto r = g.doc->save(target);
@@ -470,8 +516,7 @@ static bool saveTo(const std::wstring& target) {
         g.name = baseName(target);
     }
     afterReload();
-    if (r == PdfDoc::SaveResult::WriteFailed)
-        MessageBoxW(g.main, L"無法產生 PDF 檔案,請確認磁碟空間是否足夠。", kTitle, MB_ICONERROR);
+    reportSave(r);
     if (r == PdfDoc::SaveResult::ReplaceFailed)
         MessageBoxW(g.main, L"無法寫入目標檔案,可能是唯讀或正被其他程式使用。\n\n標記仍保留在畫面上,請用 Ctrl+Shift+S 另存新檔。", kTitle, MB_ICONERROR);
     return r == PdfDoc::SaveResult::Ok;
@@ -496,8 +541,9 @@ static bool saveAs() {
 
 static bool saveToDrive() {
     SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    bool ok = g.doc->save(tempPdfPath(), true) == PdfDoc::SaveResult::Ok;
-    if (!ok) MessageBoxW(g.main, L"無法產生 PDF 檔案,請確認磁碟空間是否足夠。", kTitle, MB_ICONERROR);
+    auto r = g.doc->save(tempPdfPath(), true);
+    reportSave(r);
+    bool ok = r == PdfDoc::SaveResult::Ok;
     ok = ok && uploadDriveFile(g.main, g.drive, g.doc->backing());
     if (!ok) g.doc->markDirty();  // 還沒進到雲端,關閉前仍要提醒
     afterReload();
@@ -513,8 +559,134 @@ static bool save() {
 // 有未儲存的標記時詢問;回傳 false 表示使用者取消
 static bool confirmDiscard() {
     if (!g.doc || !g.doc->dirty()) return true;
-    int r = MessageBoxW(g.main, (L"是否儲存「" + g.name + L"」的標記?").c_str(), kTitle, MB_YESNOCANCEL | MB_ICONQUESTION);
+    int r = MessageBoxW(g.main, (L"是否儲存「" + g.name + L"」的變更?").c_str(), kTitle, MB_YESNOCANCEL | MB_ICONQUESTION);
     return r == IDNO || (r == IDYES && save());
+}
+
+// ---- 側邊欄:目錄與書籤 ----
+
+constexpr LPARAM kNoTarget = -1;  // TreeView 項目資料:>= 0 為目錄索引,<= -2 為書籤(-2 - 索引)
+
+static HTREEITEM addNode(HTREEITEM parent, const std::wstring& text, LPARAM data) {
+    TVINSERTSTRUCTW t{};
+    t.hParent = parent;
+    t.hInsertAfter = TVI_LAST;
+    t.item.mask = TVIF_TEXT | TVIF_PARAM;
+    t.item.pszText = (LPWSTR)text.c_str();
+    t.item.lParam = data;
+    return (HTREEITEM)SendMessageW(g.tree, TVM_INSERTITEMW, 0, (LPARAM)&t);
+}
+
+static void refreshBookmarks() {
+    SendMessageW(g.tree, WM_SETREDRAW, FALSE, 0);
+    while (HTREEITEM c = TreeView_GetChild(g.tree, g.treeMarks)) TreeView_DeleteItem(g.tree, c);
+    auto& marks = g.doc->bookmarks();
+    std::wstring head = marks.empty() ? std::wstring(kBookmarkGroup) + L"(按 Ctrl+B 加入)" : kBookmarkGroup;
+    TVITEMW it{};
+    it.mask = TVIF_TEXT;
+    it.hItem = g.treeMarks;
+    it.pszText = &head[0];
+    SendMessageW(g.tree, TVM_SETITEMW, 0, (LPARAM)&it);
+    for (size_t i = 0; i < marks.size(); i++) addNode(g.treeMarks, marks[i].title, -2 - (LPARAM)i);
+    TreeView_Expand(g.tree, g.treeMarks, TVE_EXPAND);
+    SendMessageW(g.tree, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g.tree, nullptr, TRUE);
+}
+
+static void rebuildTree() {
+    SendMessageW(g.tree, WM_SETREDRAW, FALSE, 0);
+    TreeView_DeleteAllItems(g.tree);
+    g.treeMarks = addNode(TVI_ROOT, kBookmarkGroup, kNoTarget);
+    auto& items = g.doc->outline();
+    HTREEITEM root = addNode(TVI_ROOT, items.empty() ? L"這份 PDF 沒有目錄" : L"目錄", kNoTarget);
+    std::vector<HTREEITEM> parents{root};
+    for (size_t i = 0; i < items.size(); i++) {
+        parents.resize(min((size_t)items[i].depth, parents.size() - 1) + 1);
+        parents.push_back(addNode(parents.back(), items[i].title.empty() ? L"(未命名)" : items[i].title, (LPARAM)i));
+    }
+    TreeView_Expand(g.tree, root, TVE_EXPAND);
+    SendMessageW(g.tree, WM_SETREDRAW, TRUE, 0);
+    refreshBookmarks();
+}
+
+static LPARAM nodeData(HTREEITEM h) {
+    TVITEMW it{};
+    it.mask = TVIF_PARAM;
+    it.hItem = h;
+    return h && SendMessageW(g.tree, TVM_GETITEMW, 0, (LPARAM)&it) ? it.lParam : kNoTarget;
+}
+
+static void followNode(HTREEITEM h) {
+    LPARAM d = nodeData(h);
+    if (d >= 0 && d < (LPARAM)g.doc->outline().size()) goToItem(g.doc->outline()[d]);
+    if (d <= -2 && -2 - d < (LPARAM)g.doc->bookmarks().size()) goToPage(g.doc->bookmarks()[-2 - d].page);
+}
+
+static void bookmarksChanged() {
+    refreshBookmarks();
+    InvalidateRect(g.view, nullptr, FALSE);
+    updateTitle();
+}
+
+static void toggleBookmark(int page) {
+    if (!g.doc->canBookmark()) {
+        MessageBoxW(g.main, L"這份 PDF 有加密保護,無法加入書籤。", kTitle, MB_ICONINFORMATION);
+        return;
+    }
+    g.doc->toggleBookmark(page);
+    bookmarksChanged();
+}
+
+static void treeMenu(POINT screen) {
+    TVHITTESTINFO ht{};
+    ht.pt = screen;
+    ScreenToClient(g.tree, &ht.pt);
+    HTREEITEM h = TreeView_HitTest(g.tree, &ht);
+    LPARAM d = nodeData(h);
+    int i = (int)(-2 - d);
+    if (d > -2 || i >= (int)g.doc->bookmarks().size()) return;
+    TreeView_SelectItem(g.tree, h);
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"重新命名…");
+    AppendMenuW(m, MF_STRING, 2, L"移除書籤");
+    int id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, 0, g.main, nullptr);
+    DestroyMenu(m);
+    if (id == 1) {
+        InputArgs a{L"重新命名書籤", L"書籤名稱:", false, g.doc->bookmarks()[i].title};
+        if (!input(a) || a.value.empty()) return;
+        g.doc->renameBookmark(i, a.value);
+        bookmarksChanged();
+    }
+    if (id == 2) toggleBookmark(g.doc->bookmarks()[i].page);
+}
+
+static void layoutChildren() {
+    RECT r;
+    GetClientRect(g.main, &r);
+    int side = sidebarW(), h = max(0, (int)r.bottom - toolbarH());
+    ShowWindow(g.tree, side ? SW_SHOWNA : SW_HIDE);
+    if (side) MoveWindow(g.tree, 0, toolbarH(), side - splitterW(), h, TRUE);
+    MoveWindow(g.view, side, toolbarH(), max(0, (int)r.right - side), h, TRUE);
+    RECT strip{max(0, side - splitterW()), toolbarH(), side, r.bottom};
+    InvalidateRect(g.main, &strip, TRUE);
+}
+
+// 可用寬度改變後重新排版;「符合寬度」時一併調整縮放
+static void relayout() {
+    if (g.doc && g.fit) {
+        double z = min(fitZoom(), max(1.5, g.zoom));
+        if (z != g.zoom) setZoom(z, true, {0, 0});
+    }
+    layoutChildren();
+}
+
+static void showSidebar(bool on) {
+    g.sidebar = on;
+    DWORD v = on;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\PDFReader", L"Sidebar", REG_DWORD, &v, sizeof v);
+    if (!on && GetFocus() == g.tree) SetFocus(g.main);
+    relayout();
+    refreshToolbar();
 }
 
 static bool openPath(const std::wstring& file, const std::wstring& name, bool temporary) {
@@ -542,6 +714,8 @@ static bool openPath(const std::wstring& file, const std::wstring& name, bool te
     if (g.fit) g.zoom = min(fitZoom(), 1.5);
     afterReload();
     layout();
+    rebuildTree();
+    layoutChildren();
     return true;
 }
 
@@ -579,6 +753,20 @@ static bool chooseDriveMethod() {
     if (FAILED(TaskDialogIndirect(&c, &id, nullptr, nullptr))) return false;
     if (id == 100) ShellExecuteW(g.main, L"open", L"https://www.google.com/drive/download/", nullptr, nullptr, SW_SHOWNORMAL);
     return id == 101;
+}
+
+static void updateApp() {
+    std::wstring setup;
+    if (!downloadUpdate(g.main, setup)) return;
+    if (!confirmDiscard()) {
+        DeleteFileW(setup.c_str());
+        return;
+    }
+    // 更新完成後重新開啟目前的檔案
+    if (g.doc && !g.path.empty())
+        RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\PDFReader", L"Reopen", REG_SZ, g.path.c_str(), (DWORD)(g.path.size() + 1) * sizeof(wchar_t));
+    if ((INT_PTR)ShellExecuteW(g.main, L"open", setup.c_str(), L"/S /UPDATE", nullptr, SW_SHOWNORMAL) > 32) DestroyWindow(g.main);
+    else MessageBoxW(g.main, L"無法啟動安裝程式。", kTitle, MB_ICONERROR);
 }
 
 static void openFromDrive() {
@@ -631,6 +819,9 @@ static void command(int id) {
         else g.hlMode = !g.hlMode;
         refreshToolbar();
         break;
+    case ID_SIDEBAR: if (g.doc) showSidebar(!g.sidebar); break;
+    case ID_BOOKMARK: if (g.doc) toggleBookmark(currentPage()); break;
+    case ID_UPDATE: updateApp(); break;
     case ID_COPY: copySelection(); break;
     case ID_UNDO: if (g.doc) pagesChanged(g.doc->undo()); break;
     case ID_REDO: if (g.doc) pagesChanged(g.doc->redo()); break;
@@ -654,7 +845,7 @@ static void layoutToolbar() {
 }
 
 static bool enabled(int id) {
-    if (id == ID_OPEN || id == ID_DRIVE) return true;
+    if (id == ID_OPEN || id == ID_DRIVE || id == ID_UPDATE) return true;
     if (id == ID_SAVE) return g.doc && g.doc->dirty();
     return g.doc != nullptr;
 }
@@ -674,7 +865,8 @@ static void paintToolbar(HDC dc) {
     for (auto& b : g.buttons) {
         if (!b.id) continue;
         bool on = enabled(b.id), color = b.id >= ID_COLOR;
-        bool active = g.hlMode && (b.id == ID_HIGHLIGHT || b.id == ID_COLOR + g.color);
+        bool active = (g.hlMode && (b.id == ID_HIGHLIGHT || b.id == ID_COLOR + g.color)) || (b.id == ID_SIDEBAR && g.sidebar) ||
+                      (b.id == ID_BOOKMARK && g.doc && g.doc->bookmarkAt(currentPage()) >= 0);
         if (on && (active || g.hover == b.id)) {
             int d = S(10);
             GraphicsPath p;
@@ -916,6 +1108,8 @@ static bool onKey(WPARAM k) {
         case 'Y': command(ID_REDO); return true;
         case 'H': command(ID_HIGHLIGHT); return true;
         case 'G': command(ID_PAGE); return true;
+        case 'B': command(ID_BOOKMARK); return true;
+        case 'T': command(ID_SIDEBAR); return true;
         case 'W': SendMessageW(g.main, WM_CLOSE, 0, 0); return true;
         case '0': command(ID_FIT); return true;
         case '1': command(ID_ZOOMTEXT); return true;
@@ -947,6 +1141,7 @@ static void setDpi(int dpi) {
     SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0, dpi);
     if (g.font) DeleteObject(g.font);
     g.font = CreateFontIndirectW(&nm.lfMessageFont);
+    if (g.tree) SendMessageW(g.tree, WM_SETFONT, (WPARAM)g.font, TRUE);
     layoutToolbar();
     dropTiles();
 }
@@ -959,14 +1154,14 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         DragAcceptFiles(h, TRUE);
         g.view = CreateWindowExW(0, L"PDFReaderView", nullptr, WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL, 0, 0, 0, 0, h,
                                  nullptr, g.inst, nullptr);
+        g.tree = CreateWindowExW(0, WC_TREEVIEWW, nullptr, WS_CHILD | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS |
+                                 TVS_FULLROWSELECT | TVS_INFOTIP, 0, 0, 0, 0, h, nullptr, g.inst, nullptr);
+        SetWindowTheme(g.tree, L"Explorer", nullptr);
+        SendMessageW(g.tree, WM_SETFONT, (WPARAM)g.font, FALSE);
         return 0;
     case WM_SIZE:
         if (w == SIZE_MINIMIZED) return 0;
-        if (g.doc && g.fit) {
-            double z = min(fitZoom(), max(1.5, g.zoom));
-            if (z != g.zoom) setZoom(z, true, {0, 0});
-        }
-        MoveWindow(g.view, 0, toolbarH(), LOWORD(l), max(0, HIWORD(l) - toolbarH()), TRUE);
+        relayout();
         return 0;
     case WM_DPICHANGED: {
         setDpi(HIWORD(w));
@@ -976,9 +1171,50 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_GETMINMAXINFO:
-        if (!g.buttons.empty() && g.main) ((MINMAXINFO*)l)->ptMinTrackSize = {g.buttons.back().rc.right + S(26), S(320)};
+        if (g.main)  // 視窗太窄時,最右邊的「檢查更新」可以被遮住
+            ((MINMAXINFO*)l)->ptMinTrackSize = {g.buttons[g.buttons.size() - 3].rc.right + S(26), S(320)};
         return 0;
-    case WM_ERASEBKGND: return 1;
+    case WM_ERASEBKGND:
+        if (int side = sidebarW()) {
+            RECT strip{side - splitterW(), toolbarH(), side, 32767};
+            fill((HDC)w, strip, RGB(210, 212, 217));
+        }
+        return 1;
+    case WM_NOTIFY: {
+        auto* n = (NMHDR*)l;
+        if (n->hwndFrom != g.tree || !g.doc) break;
+        if (n->code == TVN_SELCHANGEDW) {
+            auto* t = (NMTREEVIEWW*)l;
+            if (t->action == TVC_BYMOUSE || t->action == TVC_BYKEYBOARD) followNode(t->itemNew.hItem);
+        }
+        if (n->code == NM_CLICK) {  // 再點一次已選取的項目也要跳轉
+            TVHITTESTINFO ht{};
+            GetCursorPos(&ht.pt);
+            ScreenToClient(g.tree, &ht.pt);
+            HTREEITEM hit = TreeView_HitTest(g.tree, &ht);
+            if (hit && !(ht.flags & TVHT_ONITEMBUTTON) && hit == TreeView_GetSelection(g.tree)) followNode(hit);
+        }
+        if (n->code == NM_RCLICK) {
+            POINT p;
+            GetCursorPos(&p);
+            treeMenu(p);
+            return 1;
+        }
+        break;
+    }
+    case WM_SETCURSOR: {
+        POINT p;
+        GetCursorPos(&p);
+        ScreenToClient(h, &p);
+        if ((HWND)w == h && LOWORD(l) == HTCLIENT && p.y >= toolbarH()) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+            return TRUE;
+        }
+        break;
+    }
+    case WM_CAPTURECHANGED:
+        g.resizing = false;
+        return 0;
     case WM_PAINT: {
         RECT r;
         GetClientRect(h, &r);
@@ -987,6 +1223,11 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_MOUSEMOVE: {
+        if (g.resizing) {
+            g.sideWidth = max(120, MulDiv(GET_X_LPARAM(l), 96, g.dpi));
+            layoutChildren();
+            return 0;
+        }
         int b = buttonAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
         if (b != g.hover) {
             g.hover = b;
@@ -1000,8 +1241,19 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g.hover = 0;
         refreshToolbar();
         return 0;
-    case WM_LBUTTONDOWN: g.pressed = buttonAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)}); return 0;
+    case WM_LBUTTONDOWN:
+        if (GET_Y_LPARAM(l) >= toolbarH()) {  // 拖曳側邊欄的分隔線
+            g.resizing = true;
+            SetCapture(h);
+            return 0;
+        }
+        g.pressed = buttonAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)}); return 0;
     case WM_LBUTTONUP: {
+        if (g.resizing) {
+            ReleaseCapture();
+            relayout();
+            return 0;
+        }
         int b = buttonAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)}), was = g.pressed;
         g.pressed = 0;
         if (b && b == was) command(b);
@@ -1034,17 +1286,20 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g.inst = inst;
-    INITCOMMONCONTROLSEX ic{sizeof ic, ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX ic{sizeof ic, ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&ic);
     Gdiplus::GdiplusStartupInput gi;
     ULONG_PTR gt;
     Gdiplus::GdiplusStartup(&gt, &gi, nullptr);
     FPDF_InitLibrary();
 
-    g.buttons = {{ID_OPEN, L"開啟", 52, {}}, {ID_DRIVE, L"Google 雲端", 96, {}}, {ID_SAVE, L"儲存", 52, {}}, {0, L"", 12, {}},
-                 {ID_ZOOMOUT, L"−", 30, {}}, {ID_ZOOMTEXT, L"", 54, {}}, {ID_ZOOMIN, L"+", 30, {}}, {ID_FIT, L"符合寬度", 76, {}},
-                 {ID_PAGE, L"", 86, {}}, {0, L"", 12, {}}, {ID_HIGHLIGHT, L"螢光筆", 64, {}}};
-    for (int i = 0; i < kColorCount; i++) g.buttons.push_back({ID_COLOR + i, L"", 30, {}});
+    g.buttons = {{ID_SIDEBAR, L"目錄", 48, {}}, {ID_OPEN, L"開啟", 48, {}}, {ID_DRIVE, L"Google 雲端", 90, {}}, {ID_SAVE, L"儲存", 48, {}},
+                 {0, L"", 8, {}}, {ID_ZOOMOUT, L"−", 28, {}}, {ID_ZOOMTEXT, L"", 52, {}}, {ID_ZOOMIN, L"+", 28, {}},
+                 {ID_FIT, L"符合寬度", 72, {}}, {ID_PAGE, L"", 80, {}}, {0, L"", 8, {}}, {ID_BOOKMARK, L"書籤", 48, {}},
+                 {ID_HIGHLIGHT, L"螢光筆", 60, {}}};
+    for (int i = 0; i < kColorCount; i++) g.buttons.push_back({ID_COLOR + i, L"", 28, {}});
+    g.buttons.push_back({0, L"", 8, {}});
+    g.buttons.push_back({ID_UPDATE, L"檢查更新", 76, {}});
 
     WNDCLASSEXW c{sizeof c};
     c.hInstance = inst;
@@ -1060,6 +1315,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     c.hCursor = nullptr;
     RegisterClassExW(&c);
 
+    const wchar_t* key = L"Software\\PDFReader";
+    DWORD side = 0, sz = sizeof side;
+    RegGetValueW(HKEY_CURRENT_USER, key, L"Sidebar", RRF_RT_REG_DWORD, nullptr, &side, &sz);
+    g.sidebar = side != 0;
+
     int dpi = GetDpiForSystem();
     HWND h = CreateWindowExW(0, L"PDFReaderMain", kTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
                              MulDiv(980, dpi, 96), MulDiv(860, dpi, 96), nullptr, nullptr, inst, nullptr);
@@ -1067,12 +1327,32 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     int argc = 0;
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-        if (argc > 1) openPath(argv[1], baseName(argv[1]), false);
+        if (argc > 1) {
+            wchar_t full[32768];  // 相對路徑轉為完整路徑,之後改變工作目錄也能找到檔案
+            DWORD n = GetFullPathNameW(argv[1], 32768, full, nullptr);
+            std::wstring f = n && n < 32768 ? full : argv[1];
+            openPath(f, baseName(f), false);
+        }
         LocalFree(argv);
+    }
+    cleanUpdateFiles();
+    wchar_t reopen[4096];
+    sz = sizeof reopen;
+    if (RegGetValueW(HKEY_CURRENT_USER, key, L"Reopen", RRF_RT_REG_SZ, nullptr, reopen, &sz) == ERROR_SUCCESS) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, key, L"Reopen");
+        if (!g.doc) openPath(reopen, baseName(reopen), false);
     }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        // 焦點在側邊欄時,Ctrl 快速鍵與 Esc 仍由主視窗處理
+        if (msg.message == WM_KEYDOWN && msg.hwnd == g.tree) {
+            if (msg.wParam == VK_ESCAPE) {
+                SetFocus(g.main);
+                continue;
+            }
+            if (GetKeyState(VK_CONTROL) < 0 && onKey(msg.wParam)) continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

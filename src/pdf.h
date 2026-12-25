@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <fpdfview.h>
 #include <fpdf_annot.h>
+#include <fpdf_doc.h>
 #include <fpdf_edit.h>
 #include <fpdf_save.h>
 #include <fpdf_text.h>
@@ -11,6 +12,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "outline.h"
 
 struct TextPos {  // 字元之間的游標位置
     int page = -1, idx = 0;
@@ -25,6 +27,13 @@ struct CharInfo {
     float dx, dy;      // 書寫方向的單位向量
 };
 
+struct OutlineItem {
+    std::wstring title;
+    int depth;
+    int page;     // -1 表示沒有可前往的頁面
+    float x, y;   // 頁面座標;沒有指定時為 NAN
+};
+
 class PdfDoc {
 public:
     ~PdfDoc();
@@ -35,7 +44,7 @@ public:
     // 回傳 FPDF_ERR_*;FPDF_ERR_SUCCESS 表示成功。
     // temporary = true 時,檔案會在關閉後刪除(例如從雲端下載的暫存檔)。
     unsigned long open(const std::wstring& path, const std::string& password, bool temporary);
-    enum class SaveResult { Ok, WriteFailed, ReplaceFailed };
+    enum class SaveResult { Ok, WriteFailed, BookmarksFailed, ReplaceFailed };
     // temporary 意義同 open()。
     SaveResult save(const std::wstring& target, bool temporary = false);
     const std::wstring& backing() const { return backing_; }  // 目前內容所在的檔案
@@ -59,7 +68,16 @@ public:
     void remove(int page, int index);
     std::vector<int> undo();  // 回傳需要重畫的頁
     std::vector<int> redo();
-    bool dirty() const { return forceDirty_ || !undo_.empty(); }
+    bool dirty() const { return forceDirty_ || !undo_.empty() || bookmarks_ != savedBookmarks_; }
+
+    // PDF 自有目錄(不含使用者書籤),依顯示順序排列
+    const std::vector<OutlineItem>& outline() const { return outline_; }
+    // 使用者書籤,依頁碼排序,每頁最多一個
+    const std::vector<Bookmark>& bookmarks() const { return bookmarks_; }
+    bool canBookmark() const { return FPDF_GetSecurityHandlerRevision(doc_) < 0; }  // 不支援加密的檔案
+    int bookmarkAt(int page) const;  // 找不到回傳 -1
+    void toggleBookmark(int page);
+    void renameBookmark(int index, const std::wstring& title) { bookmarks_[index].title = title; }
 
 private:
     struct Page {
@@ -83,7 +101,8 @@ private:
     std::vector<int> step(std::vector<Group>& from, std::vector<Group>& to, bool back);
     void push(Group g);
     void purgeHidden();
-    bool write(const std::wstring& path, FPDF_DWORD flags);
+    void readOutline();
+    bool write(const std::wstring& path, FPDF_DWORD flags, bool withBookmarks);
 
     HANDLE file_ = INVALID_HANDLE_VALUE;
     FPDF_FILEACCESS access_{};
@@ -97,6 +116,9 @@ private:
     std::vector<Group> undo_, redo_;
     // 「刪除」在存檔前只是設成隱藏,註解索引因此保持穩定,復原也不會遺失原有內容。
     std::set<std::pair<int, int>> touched_;
+    std::vector<OutlineItem> outline_;
+    std::vector<Bookmark> bookmarks_, savedBookmarks_;
+    int groupIndex_ = -1;
 };
 
 std::wstring tempPdfPath();
