@@ -11,11 +11,12 @@ public static class U {
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref P p);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern int GetDpiForWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, IntPtr e);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
 }
 '@
 [void][U]::SetProcessDPIAware()
-New-Item HKCU:\Software\PDFReader -Force | Out-Null
+if (-not (Test-Path HKCU:\Software\PDFReader)) { New-Item HKCU:\Software\PDFReader | Out-Null }
 Set-ItemProperty HKCU:\Software\PDFReader Sidebar 1 -Type DWord
 $app = Start-Process $Exe "`"$Pdf`"" -PassThru
 foreach ($i in 1..20) { Start-Sleep 1; $app.Refresh(); if ($app.MainWindowTitle -like '*.pdf*') { break } }
@@ -34,21 +35,33 @@ function Ink($b, $row) {  # 該列標題範圍內的深色像素數
     for ($x = [int](40 * $k); $x -lt 200 * $k; $x++) { if ($b.GetPixel($x, $y).GetBrightness() -lt 0.6) { $n++ } } }
   $n
 }
-[void][U]::SetCursorPos($o.X + 600 * $k, $o.Y + 500 * $k); Start-Sleep 1
-$plain = Shot plain
-$bad = @()
-foreach ($row in 0..5) {
-  $before = Ink $plain $row
-  if ($before -lt 5) { continue }
-  [void][U]::SetCursorPos($o.X + 90 * $k, $o.Y + (44 + 28 * $row + 14) * $k)
-  [U]::mouse_event(1, 1, 0, 0, [IntPtr]::Zero)
-  Start-Sleep -Milliseconds 300; $a = Ink (Shot "hover$row") $row
-  Start-Sleep -Milliseconds 1200; $c = Ink (Shot "hover$row-later") $row
-  Write-Host "row ${row}: ink $before, hover $a, later $c"
-  if ($a -lt $before / 2 -or $c -lt $before / 2) { $bad += $row }
+function Move($x, $y) { [void][U]::SetCursorPos($o.X + $x * $k, $o.Y + $y * $k); [U]::mouse_event(1, 1, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 300 }
+function Click { [U]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); [U]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 400 }
+function Key($vk, [switch]$Ctrl) {
+  if ($Ctrl) { [U]::keybd_event(0x11, 0, 0, [IntPtr]::Zero) }
+  [U]::keybd_event($vk, 0, 0, [IntPtr]::Zero); [U]::keybd_event($vk, 0, 2, [IntPtr]::Zero)
+  if ($Ctrl) { [U]::keybd_event(0x11, 0, 2, [IntPtr]::Zero) }
+  Start-Sleep -Milliseconds 400
 }
-[void]$app.CloseMainWindow(); [void]$app.WaitForExit(5000)
+Move 600 400; Click
+# 兩個書籤:第 1 頁與最後一頁
+Key 0x42 -Ctrl; Key 0x23; Key 0x42 -Ctrl
+$bad = @()
+foreach ($pass in 'fresh', 'clicked') {
+  if ($pass -eq 'clicked') { Move 90 114; Click; }
+  Move 600 500; Start-Sleep 1
+  $plain = Shot "$pass-plain"
+  foreach ($row in 0..3) {
+    $before = Ink $plain $row
+    Move 90 (44 + 28 * $row + 14)
+    $a = Ink (Shot "$pass-$row-hover") $row
+    Start-Sleep -Milliseconds 1200; $c = Ink (Shot "$pass-$row-later") $row
+    Write-Host "$pass row ${row}: ink $before, hover $a, later $c"
+    if ($before -lt 5 -or $a -lt $before / 2 -or $c -lt $before / 2) { $bad += "$pass-$row" }
+  }
+}
+Stop-Process $app
 if ($bad) {
-  foreach ($f in 'plain', "hover$($bad[0])", "hover$($bad[0])-later") { Write-Host "IMG $f $([Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/$f.png")))" }
-  throw "text disappears on hover in rows: $bad"
+  foreach ($f in Get-ChildItem *-plain.png, *-hover.png, *-later.png) { Write-Host "IMG $($f.Name) $([Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)))" }
+  throw "text disappears on hover: $bad"
 }
