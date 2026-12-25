@@ -41,6 +41,8 @@
 | Ctrl+C | 複製文字 |
 | Ctrl+滾輪、Ctrl +/- | 縮放 |
 | Ctrl+0 / Ctrl+1 | 符合寬度 / 100% |
+| ← / → | 上一頁 / 下一頁 |
+| Shift+← / Shift+→ | 放大時左右捲動 |
 | Ctrl+G | 前往頁面 |
 
 ## Google 雲端硬碟

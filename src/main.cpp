@@ -235,6 +235,20 @@ static void goToPage(int p) {
     applyScroll();
 }
 
+static void turnPage(int dir) {
+    if (!g.doc) return;
+    int p = pageAtY(g.sy + S(12));
+    if (g.sy != g.top[p] - S(12)) p = currentPage();  // 沒有對齊頁首時,以工具列顯示的頁碼為準
+    if (dir > 0) {
+        if (p + 1 < g.doc->pageCount()) goToPage(p + 1);
+        return;
+    }
+    // 頁面很小時,檔尾附近的幾頁無法捲到最上面,要略過才會真的往前移動
+    do p--;
+    while (p > 0 && g.top[p] - S(12) >= g.sy);
+    goToPage(p);
+}
+
 // ---- 頁面座標轉換 ----
 
 static void toPage(int p, POINT dev, double& x, double& y) {
@@ -1619,8 +1633,8 @@ static bool onKey(WPARAM k) {
     switch (k) {
     case VK_UP: scrollBy(0, -S(48)); return true;
     case VK_DOWN: scrollBy(0, S(48)); return true;
-    case VK_LEFT: scrollBy(-S(48), 0); return true;
-    case VK_RIGHT: scrollBy(S(48), 0); return true;
+    case VK_LEFT: shift ? scrollBy(-S(48), 0) : turnPage(-1); return true;
+    case VK_RIGHT: shift ? scrollBy(S(48), 0) : turnPage(1); return true;
     case VK_SPACE: scrollBy(0, shift ? -page : page); return true;
     case VK_PRIOR: scrollBy(0, -page); return true;
     case VK_NEXT: scrollBy(0, page); return true;
@@ -1981,7 +1995,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
                 SetFocus(g.main);
                 continue;
             }
-            if (GetKeyState(VK_CONTROL) < 0 && onKey(msg.wParam)) continue;
+            bool page = msg.wParam == VK_LEFT || msg.wParam == VK_RIGHT;  // 點過目錄後仍可用左右鍵換頁
+            if ((page || GetKeyState(VK_CONTROL) < 0) && onKey(msg.wParam)) continue;
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
