@@ -2,14 +2,17 @@
 
 極輕量的 Windows PDF 閱讀器:開啟就能看,拖曳就能畫螢光筆。
 
-- 原生 Win32 程式,執行檔約 0.4 MB,加上 PDFium(Chrome 使用的 PDF 引擎)約 8 MB,免安裝
+- 原生 Win32 程式,執行檔約 0.4 MB,加上 PDFium(Chrome 使用的 PDF 引擎)約 8 MB
 - 螢光筆存成標準 PDF 註解,可在 macOS 預覽程式、Acrobat、Edge 等閱讀器檢視
 - 需要 Windows 10(1703 以上)或 Windows 11,64 位元
 
 ## 使用方式
 
-把 `PDFReader.exe` 和 `pdfium.dll` 放在同一個資料夾,執行 `PDFReader.exe`。
-想設為預設程式:在 PDF 檔上按右鍵 →「開啟檔案」→「選擇其他應用程式」→ 選 `PDFReader.exe`。
+到 [Releases](https://github.com/glenn1024/PDF-reader/releases/latest) 下載 `PDFReader-Setup-*.exe` 安裝(不需要系統管理員權限),或下載 zip 免安裝版。
+程式沒有數位簽章,若出現 SmartScreen 警告,請按「其他資訊」→「仍要執行」。
+
+使用免安裝版時,把 `PDFReader.exe` 和 `pdfium.dll` 放在同一個資料夾,執行 `PDFReader.exe`。
+想設為預設程式:在 PDF 檔上按右鍵 →「開啟檔案」→「選擇其他應用程式」→ 選 PDF Reader。
 
 螢光筆有兩種用法:
 
@@ -75,8 +78,15 @@ cmake --build build
 
 `core_test.exe` 會測試標記、復原、存檔與選字。
 
+安裝檔以 NSIS 製作,`DIST` 資料夾需包含 `PDFReader.exe`、`pdfium.dll`、`README.md` 與 `licenses/`(取自 PDFium 套件):
+
+```
+makensis -INPUTCHARSET UTF8 -DVERSION=1.0.0 -DDIST=/path/to/PDFReader -DOUT=/path/to/PDFReader-Setup-1.0.0.exe installer/installer.nsi
+```
+
 | 檔案 | 內容 |
 | --- | --- |
 | `src/pdf.*` | PDF 核心:選字、螢光筆、復原、存檔 |
 | `src/drive.*` | Google 登入、檔案清單、下載、存回 |
 | `src/main.cpp` | 視窗、工具列、頁面顯示與操作 |
+| `installer/installer.nsi` | 安裝與解除安裝 |
