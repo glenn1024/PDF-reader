@@ -1,0 +1,110 @@
+# 推送時:編譯並在 Windows 上測試。手動執行(Run workflow)時:測試通過後發佈 release。
+name: Build and release
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版本號,例如 1.0.0
+        required: true
+      notes:
+        description: 這一版的更新內容(可留空)
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version || '0.0.0' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::版本格式需為 1.2.3"; exit 1; }
+          if gh release view "v$VERSION" >/dev/null 2>&1; then echo "::error::v$VERSION 已經發佈過"; exit 1; fi
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq g++-mingw-w64-x86-64 nsis
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake -DBUILD_TESTS=ON
+          cmake --build build -j4
+      - name: Package
+        run: installer/package.sh "$VERSION" build out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: out/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tests
+          path: |
+            build/core_test.exe
+            build/pdfium.dll
+          if-no-files-found: error
+
+  test-windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v8
+      - name: Core tests
+        working-directory: tests
+        run: |
+          ./core_test.exe keep
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Install, open a PDF, uninstall
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Get-Item packages/PDFReader-Setup-*.exe).FullName
+          $p = Start-Process $setup /S -Wait -PassThru
+          if ($p.ExitCode) { throw "setup exited with $($p.ExitCode)" }
+          $dir = "$env:LOCALAPPDATA\Programs\PDFReader"
+          $pdf = (Get-Item 'tests/copy.pdf').FullName
+          $app = Start-Process "$dir\PDFReader.exe" "`"$pdf`"" -PassThru
+          foreach ($i in 1..20) { Start-Sleep 1; $app.Refresh(); if ($app.HasExited -or $app.MainWindowTitle -like 'copy.pdf*') { break } }
+          if ($app.HasExited) { throw "app exited with $($app.ExitCode)" }
+          if ($app.MainWindowTitle -notlike 'copy.pdf*') { throw "unexpected title '$($app.MainWindowTitle)'" }
+          Write-Host "Opened: $($app.MainWindowTitle), $([int]($app.WorkingSet64 / 1MB)) MB"
+          [void]$app.CloseMainWindow()
+          if (-not $app.WaitForExit(10000)) { throw 'app did not close' }
+          # 解除安裝程式會複製自己到暫存資料夾再執行,因此要輪詢結果
+          Start-Process "$dir\Uninstall.exe" /S -Wait
+          foreach ($i in 1..20) { if (-not (Test-Path $dir)) { break }; Start-Sleep 1 }
+          if (Test-Path $dir) { throw 'files left after uninstall' }
+
+  release:
+    if: github.event_name == 'workflow_dispatch'
+    needs: test-windows
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: out
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          {
+            if [ -n "$NOTES" ]; then printf '## 更新內容\n\n%s\n\n' "$NOTES"; fi
+            sed "s/{VERSION}/$VERSION/g" .github/release-notes.md
+          } > notes.md
+          gh release create "v$VERSION" out/* --target "$GITHUB_SHA" --title "PDF Reader $VERSION" --notes-file notes.md

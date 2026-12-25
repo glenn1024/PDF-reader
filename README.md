@@ -78,15 +78,20 @@ cmake --build build
 
 `core_test.exe` 會測試標記、復原、存檔與選字。
 
-安裝檔以 NSIS 製作,`DIST` 資料夾需包含 `PDFReader.exe`、`pdfium.dll`、`README.md` 與 `licenses/`(取自 PDFium 套件):
+製作安裝檔與 zip(需要 NSIS):
 
 ```
-makensis -INPUTCHARSET UTF8 -DVERSION=1.0.0 -DDIST=/path/to/PDFReader -DOUT=/path/to/PDFReader-Setup-1.0.0.exe installer/installer.nsi
+installer/package.sh 1.0.0 build out
 ```
+
+## 發佈新版本
+
+每次推送都會自動編譯,並在 Windows 上測試。要發佈時,到 GitHub 的 **Actions** →「Build and release」→ **Run workflow**,填入版本號後執行;測試通過才會建立 release。
 
 | 檔案 | 內容 |
 | --- | --- |
 | `src/pdf.*` | PDF 核心:選字、螢光筆、復原、存檔 |
 | `src/drive.*` | Google 登入、檔案清單、下載、存回 |
 | `src/main.cpp` | 視窗、工具列、頁面顯示與操作 |
-| `installer/installer.nsi` | 安裝與解除安裝 |
+| `installer/` | 安裝程式與打包腳本 |
+| `.github/workflows/release.yml` | 自動測試與發佈 |
