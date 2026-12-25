@@ -11,6 +11,7 @@ using std::min;
 #include <cmath>
 #include <list>
 #include "drive.h"
+#include "net.h"
 #include "pdf.h"
 #include "resource.h"
 #include "update.h"
@@ -689,6 +690,76 @@ static void showSidebar(bool on) {
     refreshToolbar();
 }
 
+// ---- 記住閱讀位置 ----
+
+static const wchar_t* kPositions = L"Software\\PDFReader\\Positions";
+constexpr DWORD kMaxPositions = 500;
+
+// 只存檔案識別的雜湊值,登錄檔裡看不到檔名
+static std::wstring positionKey() {
+    std::wstring id = L"drive:" + widen(g.drive.id);
+    if (!g.path.empty()) {
+        id = g.path;
+        CharLowerBuffW(&id[0], (DWORD)id.size());
+    }
+    std::string u = narrow(id);
+    Hash h(BCRYPT_SHA256_ALGORITHM);
+    h.add(u.data(), (DWORD)u.size());
+    return widen(h.hex());
+}
+
+static void prunePositions() {  // 超過上限時刪除最久沒開的
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kPositions, 0, KEY_READ | KEY_SET_VALUE, &k)) return;
+    std::vector<std::pair<unsigned long long, std::wstring>> all;
+    for (DWORD i = 0;; i++) {
+        wchar_t name[128], data[256] = L"";
+        DWORD n = 128, size = sizeof data - sizeof(wchar_t);
+        LSTATUS e = RegEnumValueW(k, i, name, &n, nullptr, nullptr, (BYTE*)data, &size);
+        if (e == ERROR_NO_MORE_ITEMS) break;
+        if (e == ERROR_SUCCESS) all.emplace_back(wcstoull(data, nullptr, 10), name);
+        else if (e != ERROR_MORE_DATA) break;
+    }
+    if (all.size() > kMaxPositions) {
+        std::sort(all.begin(), all.end());
+        for (size_t i = 0; i < all.size() - kMaxPositions; i++) RegDeleteValueW(k, all[i].second.c_str());
+    }
+    RegCloseKey(k);
+}
+
+static void savePosition() {
+    std::wstring key;
+    if (!g.doc || g.top.empty() || (key = positionKey()).empty()) return;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    int p = pageAtY(g.sy + S(12));
+    // 以頁碼加頁內比例記錄,視窗大小或縮放不同時仍會回到同一處
+    wchar_t b[200];
+    swprintf(b, 200, L"%llu %d %.5f %.5f %d %.4f", (unsigned long long)now.dwHighDateTime << 32 | now.dwLowDateTime, p,
+             double(g.sy - g.top[p]) / pageH(p), (g.sx + viewSize().cx / 2.0) / g.contentW, (int)g.fit, g.zoom);
+    RegSetKeyValueW(HKEY_CURRENT_USER, kPositions, key.c_str(), REG_SZ, b, (DWORD)(wcslen(b) + 1) * sizeof(wchar_t));
+    prunePositions();
+}
+
+static void restorePosition() {
+    wchar_t b[200];
+    DWORD size = sizeof b;
+    unsigned long long time;
+    int p, fit;
+    double fy, fx, zoom;
+    if (RegGetValueW(HKEY_CURRENT_USER, kPositions, positionKey().c_str(), RRF_RT_REG_SZ, nullptr, b, &size) ||
+        swscanf(b, L"%llu %d %lf %lf %d %lf", &time, &p, &fy, &fx, &fit, &zoom) != 6 || p < 0 || p >= g.doc->pageCount() ||
+        !(std::fabs(fy) < 2) || !(fx >= 0 && fx <= 1))
+        return;
+    g.fit = fit != 0;
+    g.zoom = g.fit ? min(fitZoom(), 1.5) : max(kMinZoom, min(kMaxZoom, zoom));
+    dropTiles();
+    layout();
+    g.sy = g.top[p] + (int)std::lround(fy * pageH(p));
+    g.sx = (int)std::lround(fx * g.contentW - viewSize().cx / 2.0);
+    applyScroll();
+}
+
 static bool openPath(const std::wstring& file, const std::wstring& name, bool temporary) {
     auto doc = std::make_unique<PdfDoc>();
     SetCursor(LoadCursorW(nullptr, IDC_WAIT));
@@ -707,6 +778,7 @@ static bool openPath(const std::wstring& file, const std::wstring& name, bool te
                         kTitle, MB_ICONERROR);
         return false;
     }
+    savePosition();  // 換檔前記下前一份的位置
     g.doc = std::move(doc);
     g.path = temporary ? L"" : file;
     g.name = name;
@@ -716,6 +788,7 @@ static bool openPath(const std::wstring& file, const std::wstring& name, bool te
     layout();
     rebuildTree();
     layoutChildren();
+    if (!temporary) restorePosition();  // 雲端檔案由 openFromDrive 處理
     return true;
 }
 
@@ -780,7 +853,9 @@ static void openFromDrive() {
         if (!chooseDriveMethod()) return;
     }
     DriveFile f;
-    if (confirmDiscard() && pickDriveFile(g.main, f) && openPath(f.tempPath, f.name, true)) g.drive = f;
+    if (!confirmDiscard() || !pickDriveFile(g.main, f) || !openPath(f.tempPath, f.name, true)) return;
+    g.drive = f;
+    restorePosition();
 }
 
 // ---- 命令 ----
@@ -1276,7 +1351,11 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (confirmDiscard()) DestroyWindow(h);
         return 0;
     case WM_QUERYENDSESSION: return confirmDiscard();
+    case WM_ENDSESSION:
+        if (w) savePosition();  // 關機或登出時不會收到 WM_DESTROY
+        return 0;
     case WM_DESTROY:
+        savePosition();
         g.doc.reset();  // 需在 PDFium 結束前釋放
         PostQuitMessage(0);
         return 0;
