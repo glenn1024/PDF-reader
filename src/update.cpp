@@ -126,7 +126,7 @@ struct State {
     bool checked(HWND d, const Job& j) {
         const Release& r = j.release;
         if (!j.ok) {
-            MessageBoxW(d, r.status == 404 ? L"目前沒有已發佈的版本。"
+            MessageBoxW(d, r.status == 404 ? L"找不到更新資訊。可能尚未發佈任何版本,或發佈頁面目前不是公開的。"
                            : r.status == 403 || r.status == 429 ? L"GitHub 暫時限制查詢次數,請稍後再試。"
                                                                 : L"無法檢查更新,請確認網路連線後再試。",
                         L"檢查更新", MB_ICONWARNING);
