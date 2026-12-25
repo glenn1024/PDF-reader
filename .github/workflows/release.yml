@@ -49,6 +49,7 @@ jobs:
           name: tests
           path: |
             build/core_test.exe
+            build/net_test.exe
             build/pdfium.dll
           if-no-files-found: error
 
@@ -66,7 +67,9 @@ jobs:
         run: |
           ./core_test.exe keep
           if ($LASTEXITCODE) { exit 1 }
-      - name: Install, open a PDF, uninstall
+      - name: Query and verify the latest release
+        run: ./tests/net_test.exe
+      - name: Install, open a PDF, update, uninstall
         run: |
           $ErrorActionPreference = 'Stop'
           $setup = (Get-Item packages/PDFReader-Setup-*.exe).FullName
