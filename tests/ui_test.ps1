@@ -1,4 +1,4 @@
-﻿# 在真正的 Windows 上檢查畫面:滑鼠移到側邊欄項目上時,文字不能消失。
+﻿# 在真正的 Windows 上檢查畫面:滑鼠移到側邊欄項目上時,文字不能消失;再開啟的檔案要成為同一視窗的分頁。
 param([string]$Exe, [string]$Pdf)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -60,8 +60,19 @@ foreach ($pass in 'fresh', 'clicked') {
     if ($before -lt 5 -or $a -lt $before / 2 -or $c -lt $before / 2) { $bad += "$pass-$row" }
   }
 }
+# 分頁:同時啟動兩個程序,檔案都要進到原本的視窗
+$dir = Split-Path $Pdf
+$others = foreach ($n in 'second.pdf', 'third.pdf') { Copy-Item $Pdf "$dir/$n"; Start-Process $Exe "`"$dir/$n`"" -PassThru }
+foreach ($p in $others) { if (-not $p.WaitForExit(15000)) { throw 'second instance opened its own window' } }
+Start-Sleep 2; $app.Refresh(); $first = $app.MainWindowTitle
+$null = Shot tabs
+[void][U]::SetForegroundWindow($h)
+Tap 0x09 -Ctrl; $app.Refresh(); $next = $app.MainWindowTitle   # 從最後一個分頁繞回第一個
+Write-Host "tabs: '$first' -> '$next'"
+if ($first -notmatch '^(second|third)\.pdf' -or $next -notlike '*copy.pdf*') { $bad += 'tabs' }
 Stop-Process $app
+Write-Host "IMG tabs.png $([Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/tabs.png")))"
 if ($bad) {
   foreach ($f in Get-ChildItem *-plain.png, *-hover.png, *-later.png) { Write-Host "IMG $($f.Name) $([Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)))" }
-  throw "text disappears on hover: $bad"
+  throw "failed: $bad"
 }

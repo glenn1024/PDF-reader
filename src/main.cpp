@@ -47,26 +47,40 @@ struct Button {
     RECT rc;
 };
 
-static struct App {
+// 一個分頁的狀態。目前的分頁放在 g 本身,其餘的存放在 g.tabs。
+struct Tab {
+    std::unique_ptr<PdfDoc> doc;
+    std::wstring path, name;  // path 為空表示檔案來自雲端,儲存時上傳回 drive
+    DriveFile drive;
+    double zoom = 1;
+    bool fit = true;
+    int sx = 0, sy = 0;
+    TextPos anchor, caret;
+    struct { int page; double fy, fx; } pos{};  // 離開分頁時的位置
+    std::vector<bool> expanded;                 // 離開分頁時目錄的展開狀態
+    bool marksOpen = true, outlineOpen = true;
+};
+
+static struct App : Tab {
     HINSTANCE inst;
     HWND main, view, tree;
     HFONT font = nullptr, bold = nullptr;
     int dpi = 96;
 
-    std::unique_ptr<PdfDoc> doc;
-    std::wstring path, name;  // path 為空表示檔案來自雲端,儲存時上傳回 drive
-    DriveFile drive;
+    std::vector<Tab> tabs;  // 依顯示順序;tabs[active] 是空位,內容在 g
+    int active = 0;
+    int tabScroll = 0, tabHover = -1, tabPressed = -1;
+    bool closeHover = false, closePressed = false;
+    HWND tip = nullptr;
+    std::vector<std::wstring> incoming;  // 其他程序傳來、等待開啟的檔案
 
-    double zoom = 1;
-    bool fit = true;
-    int sx = 0, sy = 0, contentW = 0, contentH = 0;
+    int contentW = 0, contentH = 0;
     std::vector<int> top;
     std::list<Tile> tiles;  // 最近使用的在最前面
 
     bool hlMode = false;
     int color = 0;
     enum { None, Text, Area } drag = None;
-    TextPos anchor, caret;
     int areaPage = 0;
     POINT areaFrom{}, areaTo{};  // 頁面內的裝置座標
     int menuPage = -1, menuAnnot = -1;
@@ -76,7 +90,7 @@ static struct App {
 
     bool sidebar = false, resizing = false;
     int sideWidth = 240;  // 以 96 DPI 為準
-    HTREEITEM treeMarks = nullptr;
+    HTREEITEM treeMarks = nullptr, treeRoot = nullptr;
     std::vector<HTREEITEM> treeItems;  // 與 outline() 的索引對應
     HTREEITEM treeCurrent = nullptr;   // 目前讀到的章節
     int pinned = -1, pinnedY = 0;      // 剛從目錄點選的項目;捲動後失效
@@ -84,6 +98,8 @@ static struct App {
 
 static int S(int v) { return MulDiv(v, g.dpi, 96); }
 static int toolbarH() { return S(44); }
+static int tabsH() { return g.tabs.size() > 1 ? S(34) : 0; }  // 只有一份檔案時不佔空間
+static int headerH() { return toolbarH() + tabsH(); }
 static int splitterW() { return S(5); }
 static int sidebarW() {  // 含分隔線;未顯示時為 0
     if (!g.sidebar || !g.doc) return 0;
@@ -118,7 +134,7 @@ static void dropTiles() {
 static void refreshToolbar() {
     RECT r;
     GetClientRect(g.main, &r);
-    r.bottom = toolbarH();
+    r.bottom = headerH();
     InvalidateRect(g.main, &r, FALSE);
 }
 
@@ -515,7 +531,14 @@ static void reportSave(PdfDoc::SaveResult r) {
                             L"若要先保存螢光筆標記,請把書籤改回原狀後再儲存。", kTitle, MB_ICONERROR);
 }
 
+static int findTab(const std::wstring& path);
+
 static bool saveTo(const std::wstring& target) {
+    int other = findTab(target);
+    if (other >= 0 && other != g.active) {
+        MessageBoxW(g.main, L"這個檔案正在另一個分頁中開啟,請先關閉該分頁,或改用其他檔名。", kTitle, MB_ICONEXCLAMATION);
+        return false;
+    }
     SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     auto r = g.doc->save(target);
     if (r == PdfDoc::SaveResult::Ok) {
@@ -585,13 +608,15 @@ static HTREEITEM addNode(HTREEITEM parent, const std::wstring& text, LPARAM data
     return (HTREEITEM)SendMessageW(g.tree, TVM_INSERTITEMW, 0, (LPARAM)&t);
 }
 
-static void refreshBookmarks() {
+static bool expanded(HTREEITEM h) { return TreeView_GetItemState(g.tree, h, TVIS_EXPANDED) & TVIS_EXPANDED; }
+
+static void refreshBookmarks(bool open = true) {
     SendMessageW(g.tree, WM_SETREDRAW, FALSE, 0);
     while (HTREEITEM c = TreeView_GetChild(g.tree, g.treeMarks)) TreeView_DeleteItem(g.tree, c);
     auto& marks = g.doc->bookmarks();
     for (size_t i = 0; i < marks.size(); i++) addNode(g.treeMarks, marks[i].title, -2 - (LPARAM)i);
     if (marks.empty()) addNode(g.treeMarks, L"按 Ctrl+B 加入目前頁面", kNoTarget);
-    TreeView_Expand(g.tree, g.treeMarks, TVE_EXPAND);
+    if (open) TreeView_Expand(g.tree, g.treeMarks, TVE_EXPAND);
     SendMessageW(g.tree, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g.tree, nullptr, TRUE);
 }
@@ -604,7 +629,7 @@ static void rebuildTree() {
     TreeView_DeleteAllItems(g.tree);
     g.treeMarks = addNode(TVI_ROOT, kBookmarkGroup, kNoTarget);
     auto& items = g.doc->outline();
-    HTREEITEM root = addNode(TVI_ROOT, L"目錄", kNoTarget);
+    HTREEITEM root = g.treeRoot = addNode(TVI_ROOT, L"目錄", kNoTarget);
     std::vector<HTREEITEM> parents{root};
     for (size_t i = 0; i < items.size(); i++) {
         parents.resize(min((size_t)items[i].depth, parents.size() - 1) + 1);
@@ -613,15 +638,13 @@ static void rebuildTree() {
     }
     if (items.empty()) addNode(root, L"這份 PDF 沒有目錄", kNoTarget);
     for (size_t i = 0; i < items.size(); i++)
-        if (items[i].open) TreeView_Expand(g.tree, g.treeItems[i], TVE_EXPAND);
-    TreeView_Expand(g.tree, root, TVE_EXPAND);
+        if (g.expanded.size() == items.size() ? (bool)g.expanded[i] : items[i].open) TreeView_Expand(g.tree, g.treeItems[i], TVE_EXPAND);
+    if (g.outlineOpen) TreeView_Expand(g.tree, root, TVE_EXPAND);
     SendMessageW(g.tree, WM_SETREDRAW, TRUE, 0);
-    refreshBookmarks();
+    refreshBookmarks(g.marksOpen);
     TreeView_EnsureVisible(g.tree, g.treeMarks);
     markCurrentChapter();
 }
-
-static bool expanded(HTREEITEM h) { return TreeView_GetItemState(g.tree, h, TVIS_EXPANDED) & TVIS_EXPANDED; }
 
 // 標示目前讀到的章節;所屬上層收合時改標示看得見的那一層
 static void markCurrentChapter() {
@@ -697,23 +720,24 @@ static void drawNode(const NMTVCUSTOMDRAW& cd) {
     bool selected = (cd.nmcd.uItemState & CDIS_SELECTED) && GetFocus() == g.tree;
     bool hot = (cd.nmcd.uItemState & CDIS_HOT) && !hint;
     fill(dc, row, current ? RGB(222, 233, 252) : selected ? RGB(228, 231, 236) : hot ? RGB(236, 238, 242) : kSideColor);
-    Graphics gr(dc);
-    gr.SetSmoothingMode(SmoothingModeAntiAlias);
     if (current) fill(dc, {row.left, row.top, row.left + S(3), row.bottom}, RGB(50, 110, 220));
     if (header && h != g.treeMarks) fill(dc, {row.left + S(10), row.top, row.right - S(10), row.top + 1}, RGB(214, 217, 222));
 
+    // TreeView 的緩衝 DC 可能有座標位移,Graphics 存在期間用 GDI 畫字會畫到錯的位置,因此必須先釋放
+    std::unique_ptr<Graphics> gr(new Graphics(dc));
+    gr->SetSmoothingMode(SmoothingModeAntiAlias);
     REAL cx = (REAL)(label.left - S(10)), cy = (row.top + row.bottom) / 2.0f, u = g.dpi / 96.0f;
     if (mark) {
         PointF p[] = {{cx - 4 * u, cy - 6 * u}, {cx + 4 * u, cy - 6 * u}, {cx + 4 * u, cy + 6 * u}, {cx, cy + 3 * u}, {cx - 4 * u, cy + 6 * u}};
         SolidBrush br(Gdiplus::Color(255, 220, 60, 60));
-        gr.FillPolygon(&br, p, 5);
+        gr->FillPolygon(&br, p, 5);
     } else if (!hint && TreeView_GetChild(g.tree, h)) {
         PointF closed[] = {{cx - 2 * u, cy - 4 * u}, {cx + 2 * u, cy}, {cx - 2 * u, cy + 4 * u}};
         PointF open[] = {{cx - 4 * u, cy - 2 * u}, {cx, cy + 2 * u}, {cx + 4 * u, cy - 2 * u}};
         Pen pen(Gdiplus::Color(255, 120, 126, 138), 1.5f * u);
-        gr.DrawLines(&pen, expanded(h) ? open : closed, 3);
+        gr->DrawLines(&pen, expanded(h) ? open : closed, 3);
     }
-    gr.Flush(FlushIntentionSync);
+    gr.reset();
 
     SetBkMode(dc, TRANSPARENT);
     RECT text{label.left, row.top, row.right - S(10), row.bottom};
@@ -793,11 +817,11 @@ static void treeMenu(POINT screen) {
 static void layoutChildren() {
     RECT r;
     GetClientRect(g.main, &r);
-    int side = sidebarW(), h = max(0, (int)r.bottom - toolbarH());
+    int side = sidebarW(), h = max(0, (int)r.bottom - headerH());
     ShowWindow(g.tree, side ? SW_SHOWNA : SW_HIDE);
-    if (side) MoveWindow(g.tree, 0, toolbarH(), side - splitterW(), h, TRUE);
-    MoveWindow(g.view, side, toolbarH(), max(0, (int)r.right - side), h, TRUE);
-    RECT strip{max(0, side - splitterW()), toolbarH(), side, r.bottom};
+    if (side) MoveWindow(g.tree, 0, headerH(), side - splitterW(), h, TRUE);
+    MoveWindow(g.view, side, headerH(), max(0, (int)r.right - side), h, TRUE);
+    RECT strip{max(0, side - splitterW()), headerH(), side, r.bottom};
     InvalidateRect(g.main, &strip, TRUE);
     markCurrentChapter();
 }
@@ -857,16 +881,30 @@ static void prunePositions() {  // 超過上限時刪除最久沒開的
     RegCloseKey(k);
 }
 
+// 以頁碼加頁內比例記錄,視窗大小或縮放不同時仍會回到同一處
+static void capturePosition() {
+    int p = pageAtY(g.sy + S(12));
+    g.pos = {p, double(g.sy - g.top[p]) / pageH(p), (g.sx + viewSize().cx / 2.0) / g.contentW};
+}
+
+static void applyPosition() {
+    if (g.fit) g.zoom = min(fitZoom(), max(1.5, g.zoom));
+    dropTiles();
+    layout();
+    g.sy = g.top[g.pos.page] + (int)std::lround(g.pos.fy * pageH(g.pos.page));
+    g.sx = (int)std::lround(g.pos.fx * g.contentW - viewSize().cx / 2.0);
+    applyScroll();
+}
+
 static void savePosition() {
     std::wstring key;
     if (!g.doc || g.top.empty() || (key = positionKey()).empty()) return;
     FILETIME now;
     GetSystemTimeAsFileTime(&now);
-    int p = pageAtY(g.sy + S(12));
-    // 以頁碼加頁內比例記錄,視窗大小或縮放不同時仍會回到同一處
+    capturePosition();
     wchar_t b[200];
-    swprintf(b, 200, L"%llu %d %.5f %.5f %d %.4f", (unsigned long long)now.dwHighDateTime << 32 | now.dwLowDateTime, p,
-             double(g.sy - g.top[p]) / pageH(p), (g.sx + viewSize().cx / 2.0) / g.contentW, (int)g.fit, g.zoom);
+    swprintf(b, 200, L"%llu %d %.5f %.5f %d %.4f", (unsigned long long)now.dwHighDateTime << 32 | now.dwLowDateTime, g.pos.page,
+             g.pos.fy, g.pos.fx, (int)g.fit, g.zoom);
     RegSetKeyValueW(HKEY_CURRENT_USER, kPositions, key.c_str(), REG_SZ, b, (DWORD)(wcslen(b) + 1) * sizeof(wchar_t));
     prunePositions();
 }
@@ -882,15 +920,151 @@ static void restorePosition() {
         !(std::fabs(fy) < 2) || !(fx >= 0 && fx <= 1))
         return;
     g.fit = fit != 0;
-    g.zoom = g.fit ? min(fitZoom(), 1.5) : max(kMinZoom, min(kMaxZoom, zoom));
-    dropTiles();
-    layout();
-    g.sy = g.top[p] + (int)std::lround(fy * pageH(p));
-    g.sx = (int)std::lround(fx * g.contentW - viewSize().cx / 2.0);
-    applyScroll();
+    if (!g.fit) g.zoom = max(kMinZoom, min(kMaxZoom, zoom));
+    g.pos = {p, fy, fx};
+    applyPosition();
 }
 
-static bool openPath(const std::wstring& file, const std::wstring& name, bool temporary) {
+// ---- 分頁 ----
+
+static Tab& tabAt(int i) { return i == g.active ? g : g.tabs[i]; }
+
+static int tabW() {
+    RECT r;
+    GetClientRect(g.main, &r);
+    return max(S(90), min(S(220), (int)(r.right - S(34)) / max(1, (int)g.tabs.size())));  // 右側留給「+」
+}
+static void scrollTabs(int x) {
+    RECT r;
+    GetClientRect(g.main, &r);
+    g.tabScroll = max(0, min(x, tabW() * (int)g.tabs.size() - (int)(r.right - S(34))));
+}
+static void showActiveTab() {
+    RECT r;
+    GetClientRect(g.main, &r);
+    int l = g.active * tabW(), room = r.right - S(34);
+    scrollTabs(max(l + tabW() - room, min(g.tabScroll, l)));
+}
+static RECT tabRect(int i) {  // i == 分頁數時為「+」按鈕
+    RECT r;
+    GetClientRect(g.main, &r);
+    int n = (int)g.tabs.size(), w = tabW();
+    if (i == n) {
+        int x = min(n * w, (int)r.right - S(34));
+        return {x, toolbarH(), x + S(34), headerH()};
+    }
+    return {i * w - g.tabScroll, toolbarH(), (i + 1) * w - g.tabScroll, headerH()};
+}
+static RECT closeRect(int i) {
+    RECT r = tabRect(i);
+    int y = (r.top + r.bottom) / 2;
+    return {r.right - S(26), y - S(9), r.right - S(8), y + S(9)};
+}
+static int tabHit(POINT p, bool& close) {  // 沒有時回傳 -1
+    close = false;
+    if (p.y < toolbarH() || p.y >= headerH()) return -1;
+    int n = (int)g.tabs.size();
+    RECT r = tabRect(n);
+    if (p.x >= r.left) return PtInRect(&r, p) ? n : -1;
+    int i = (int)(p.x + g.tabScroll) / tabW();
+    if (i >= n) return -1;
+    r = closeRect(i);
+    close = PtInRect(&r, p);
+    return i;
+}
+
+// 把目前的分頁收進 g.tabs,之後要立刻載入另一個
+static void parkTab() {
+    if (!g.doc) return;
+    if (GetCapture()) ReleaseCapture();
+    savePosition();
+    g.expanded.clear();
+    for (auto h : g.treeItems) g.expanded.push_back(expanded(h));
+    g.marksOpen = expanded(g.treeMarks);
+    g.outlineOpen = expanded(g.treeRoot);
+    g.tabs[g.active] = std::move(static_cast<Tab&>(g));
+    static_cast<Tab&>(g) = Tab{};
+}
+
+static void showTab() {  // g 的內容換成另一份文件之後
+    dropTiles();
+    g.treeItems.clear();
+    layout();
+    rebuildTree();
+    layoutChildren();
+    showActiveTab();
+    updateTitle();
+}
+
+static void activateTab(int i) {
+    if (i == g.active || i < 0 || i >= (int)g.tabs.size()) return;
+    parkTab();
+    g.active = i;
+    static_cast<Tab&>(g) = std::move(g.tabs[i]);
+    showTab();
+    applyPosition();
+}
+
+static void moveTab(int to) {
+    if (to == g.active || to < 0 || to >= (int)g.tabs.size()) return;
+    Tab t = std::move(g.tabs[g.active]);
+    g.tabs.erase(g.tabs.begin() + g.active);
+    g.tabs.insert(g.tabs.begin() + to, std::move(t));
+    g.active = to;
+    showActiveTab();
+    refreshToolbar();
+}
+
+static void closeTab(int i) {
+    if (g.tabs.size() < 2) {
+        SendMessageW(g.main, WM_CLOSE, 0, 0);
+        return;
+    }
+    if (tabAt(i).doc->dirty()) activateTab(i);  // 詢問是否儲存時,讓使用者看到是哪一份
+    if (i != g.active) {
+        g.tabs.erase(g.tabs.begin() + i);
+        if (i < g.active) g.active--;
+        relayout();
+        showActiveTab();
+        refreshToolbar();
+        return;
+    }
+    if (!confirmDiscard()) return;
+    parkTab();
+    g.tabs.erase(g.tabs.begin() + i);
+    g.active = min(i, (int)g.tabs.size() - 1);
+    static_cast<Tab&>(g) = std::move(g.tabs[g.active]);
+    showTab();
+    applyPosition();
+}
+
+static bool confirmAll() {  // 逐一詢問有未儲存變更的分頁
+    if (!confirmDiscard()) return false;
+    int first = g.active;
+    for (int i = 0; i < (int)g.tabs.size(); i++) {
+        if (i == first || !tabAt(i).doc->dirty()) continue;
+        activateTab(i);
+        if (!confirmDiscard()) return false;
+    }
+    activateTab(first);
+    return true;
+}
+
+static bool samePath(const std::wstring& a, const std::wstring& b) {
+    return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+static int findTab(const std::wstring& path) {
+    for (int i = 0; i < (int)g.tabs.size(); i++)
+        if (!path.empty() && samePath(tabAt(i).path, path)) return i;
+    return -1;
+}
+
+// 在新分頁開啟;已經開啟的檔案則切換過去
+static bool openPath(const std::wstring& file, const std::wstring& name, bool temporary, const DriveFile& drive = {}) {
+    if (int i = temporary ? -1 : findTab(file); i >= 0) {
+        activateTab(i);
+        return true;
+    }
     auto doc = std::make_unique<PdfDoc>();
     SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     unsigned long e = doc->open(file, "", temporary);
@@ -908,22 +1082,44 @@ static bool openPath(const std::wstring& file, const std::wstring& name, bool te
                         kTitle, MB_ICONERROR);
         return false;
     }
-    savePosition();  // 換檔前記下前一份的位置
+    parkTab();
+    g.tabs.emplace_back();
+    g.active = (int)g.tabs.size() - 1;
     g.doc = std::move(doc);
     g.path = temporary ? L"" : file;
     g.name = name;
-    g.sx = g.sy = 0;
-    if (g.fit) g.zoom = min(fitZoom(), 1.5);
-    afterReload();
-    layout();
-    rebuildTree();
-    layoutChildren();
-    if (!temporary) restorePosition();  // 雲端檔案由 openFromDrive 處理
+    g.drive = drive;
+    g.zoom = min(fitZoom(), 1.5);
+    showTab();
+    restorePosition();
     return true;
 }
 
+static std::wstring fullPath(const std::wstring& f) {
+    std::vector<wchar_t> b(32768);
+    DWORD n = GetFullPathNameW(f.c_str(), (DWORD)b.size(), b.data(), nullptr);
+    return n && n < b.size() ? b.data() : f;
+}
+
+static void openFiles(const std::vector<std::wstring>& files) {
+    for (auto& f : files) openPath(fullPath(f), baseName(f), false);
+}
+
+// 正在顯示對話框、選單或拖曳時不能換分頁,稍後再試
+static void openIncoming() {
+    GUITHREADINFO t{sizeof t};
+    GetGUIThreadInfo(GetCurrentThreadId(), &t);
+    if (!IsWindowEnabled(g.main) || GetCapture() || (t.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE))) {
+        SetTimer(g.main, 2, 300, nullptr);
+        return;
+    }
+    KillTimer(g.main, 2);
+    std::vector<std::wstring> files;
+    files.swap(g.incoming);
+    openFiles(files);
+}
+
 static void openDialog(const wchar_t* folder = nullptr) {
-    if (!confirmDiscard()) return;
     wchar_t f[32768] = L"";
     OPENFILENAMEW o{sizeof o};
     o.hwndOwner = g.main;
@@ -931,8 +1127,18 @@ static void openDialog(const wchar_t* folder = nullptr) {
     o.lpstrFile = f;
     o.nMaxFile = 32768;
     o.lpstrInitialDir = folder;
-    o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameW(&o)) openPath(f, baseName(f), false);
+    o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_ALLOWMULTISELECT;
+    if (!GetOpenFileNameW(&o)) {
+        if (CommDlgExtendedError() == FNERR_BUFFERTOOSMALL) MessageBoxW(g.main, L"一次選取的檔案太多,請分批開啟。", kTitle, MB_ICONINFORMATION);
+        return;
+    }
+    // 選一個時是完整路徑;選多個時是資料夾,後面接著各個檔名
+    std::vector<std::wstring> files;
+    std::wstring dir = f;
+    for (wchar_t* n = f + dir.size() + 1; *n; n += wcslen(n) + 1)
+        files.push_back(dir + (dir.back() == L'\\' ? L"" : L"\\") + n);
+    if (files.empty()) files.push_back(dir);
+    openFiles(files);
 }
 
 // 找不到雲端硬碟電腦版時,說明兩種連接方式。回傳 true 表示要使用自己的 OAuth 用戶端。
@@ -961,13 +1167,17 @@ static bool chooseDriveMethod() {
 static void updateApp() {
     std::wstring setup;
     if (!downloadUpdate(g.main, setup)) return;
-    if (!confirmDiscard()) {
+    if (!confirmAll()) {
         DeleteFileW(setup.c_str());
         return;
     }
-    // 更新完成後重新開啟目前的檔案
-    if (g.doc && !g.path.empty())
-        RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\PDFReader", L"Reopen", REG_SZ, g.path.c_str(), (DWORD)(g.path.size() + 1) * sizeof(wchar_t));
+    // 更新完成後重新開啟所有本機檔案;最後再列一次目前的檔案,讓它成為使用中的分頁
+    std::wstring list;
+    for (int i = 0; i < (int)g.tabs.size(); i++)
+        if (!tabAt(i).path.empty()) list += tabAt(i).path + L"\n";
+    list += g.path;
+    if (!list.empty())
+        RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\PDFReader", L"Reopen", REG_SZ, list.c_str(), (DWORD)(list.size() + 1) * sizeof(wchar_t));
     if ((INT_PTR)ShellExecuteW(g.main, L"open", setup.c_str(), L"/S /UPDATE", nullptr, SW_SHOWNORMAL) > 32) DestroyWindow(g.main);
     else MessageBoxW(g.main, L"無法啟動安裝程式。", kTitle, MB_ICONERROR);
 }
@@ -983,9 +1193,14 @@ static void openFromDrive() {
         if (!chooseDriveMethod()) return;
     }
     DriveFile f;
-    if (!confirmDiscard() || !pickDriveFile(g.main, f) || !openPath(f.tempPath, f.name, true)) return;
-    g.drive = f;
-    restorePosition();
+    if (!pickDriveFile(g.main, f)) return;
+    for (int i = 0; i < (int)g.tabs.size(); i++)
+        if (tabAt(i).path.empty() && tabAt(i).drive.id == f.id) {  // 已經開啟
+            DeleteFileW(f.tempPath.c_str());
+            activateTab(i);
+            return;
+        }
+    openPath(f.tempPath, f.name, true, f);
 }
 
 // ---- 命令 ----
@@ -1101,6 +1316,79 @@ static void paintToolbar(HDC dc) {
         SetTextColor(dc, on ? RGB(35, 38, 45) : RGB(170, 173, 180));
         DrawTextW(dc, t.c_str(), -1, &b.rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
+}
+
+static void drawCross(Gdiplus::Graphics& gr, const RECT& r, int half, bool plus, const Gdiplus::Color& c) {
+    Gdiplus::Pen pen(c, 1.3f * g.dpi / 96);
+    int x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+    if (plus) {
+        gr.DrawLine(&pen, x - half, y, x + half, y);
+        gr.DrawLine(&pen, x, y - half, x, y + half);
+    } else {
+        gr.DrawLine(&pen, x - half, y - half, x + half, y + half);
+        gr.DrawLine(&pen, x - half, y + half, x + half, y - half);
+    }
+}
+
+static void paintTabs(HDC dc) {
+    using namespace Gdiplus;
+    if (!tabsH()) return;
+    RECT all;
+    GetClientRect(g.main, &all);
+    all.top = toolbarH();
+    all.bottom = headerH();
+    const COLORREF idle = RGB(236, 238, 242), border = RGB(210, 212, 217);
+    fill(dc, all, idle);
+    fill(dc, {all.left, all.bottom - 1, all.right, all.bottom}, border);
+    int n = (int)g.tabs.size();
+    RECT add = tabRect(n);
+    HRGN clip = CreateRectRgn(0, all.top, add.left, all.bottom);
+    SelectClipRgn(dc, clip);
+    for (int i = 0; i < n; i++) {
+        RECT r = tabRect(i), c = closeRect(i);
+        if (r.right <= 0 || r.left >= add.left) continue;
+        bool active = i == g.active, hot = i == g.tabHover;
+        if (active) fill(dc, r, RGB(250, 250, 251));
+        else if (hot) fill(dc, {r.left, r.top, r.right, r.bottom - 1}, RGB(227, 230, 235));
+        fill(dc, {r.right - 1, r.top, r.right, r.bottom}, border);
+        if (active) fill(dc, {r.left, r.top, r.right - 1, r.top + S(2)}, RGB(50, 110, 220));
+        bool dirty = tabAt(i).doc->dirty();
+        RECT t{r.left + S(12), r.top, c.left - S(4), r.bottom};
+        SelectObject(dc, g.font);
+        SetTextColor(dc, active ? RGB(35, 38, 45) : RGB(95, 100, 112));
+        DrawTextW(dc, tabAt(i).name.c_str(), -1, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        Graphics gr(dc);
+        gr.SetSmoothingMode(SmoothingModeAntiAlias);
+        if (hot && g.closeHover) {
+            SolidBrush br(Gdiplus::Color(255, 208, 212, 220));
+            gr.FillEllipse(&br, (INT)c.left, (INT)c.top, (INT)(c.right - c.left), (INT)(c.bottom - c.top));
+        }
+        if (dirty && !hot) {  // 未儲存的分頁以圓點表示,滑鼠移上去才換成關閉鈕
+            SolidBrush br(Gdiplus::Color(255, 120, 126, 138));
+            int d = S(7), x = (c.left + c.right - d) / 2, y = (c.top + c.bottom - d) / 2;
+            gr.FillEllipse(&br, x, y, d, d);
+        } else if (active || hot) {
+            drawCross(gr, c, S(4), false, Gdiplus::Color(255, 90, 96, 108));
+        }
+    }
+    SelectClipRgn(dc, nullptr);
+    DeleteObject(clip);
+    if (g.tabHover == n) fill(dc, {add.left, add.top, add.right, add.bottom - 1}, RGB(227, 230, 235));
+    Graphics gr(dc);
+    drawCross(gr, add, S(5), true, Gdiplus::Color(255, 90, 96, 108));
+}
+
+static void paintHeader(HDC dc) {
+    paintToolbar(dc);
+    paintTabs(dc);
+}
+
+static void hoverTab(int i, bool close) {
+    if (i == g.tabHover && close == g.closeHover) return;
+    if (i != g.tabHover) SendMessageW(g.tip, TTM_POP, 0, 0);
+    g.tabHover = i;
+    g.closeHover = close;
+    refreshToolbar();
 }
 
 static int buttonAt(POINT p) {
@@ -1315,7 +1603,10 @@ static bool onKey(WPARAM k) {
         case 'G': command(ID_PAGE); return true;
         case 'B': command(ID_BOOKMARK); return true;
         case 'T': command(ID_SIDEBAR); return true;
-        case 'W': SendMessageW(g.main, WM_CLOSE, 0, 0); return true;
+        case 'W': closeTab(g.active); return true;
+        case VK_TAB: case VK_NEXT: case VK_PRIOR:
+            if (int n = (int)g.tabs.size()) activateTab((g.active + (k == VK_PRIOR || (k == VK_TAB && shift) ? n - 1 : 1)) % n);
+            return true;
         case '0': command(ID_FIT); return true;
         case '1': command(ID_ZOOMTEXT); return true;
         case VK_OEM_PLUS: case VK_ADD: command(ID_ZOOMIN); return true;
@@ -1354,6 +1645,31 @@ static void setDpi(int dpi) {
     dropTiles();
 }
 
+constexpr ULONG_PTR kOpenMessage = 0x50444631;
+
+static std::vector<std::wstring> splitLines(const std::wstring& s) {
+    std::vector<std::wstring> v;
+    for (size_t i = 0, e; i < s.size(); i = e + 1) {
+        e = min(s.find(L'\n', i), s.size());
+        if (e > i) v.push_back(s.substr(i, e - i));
+    }
+    return v;
+}
+
+// 已有視窗時請它以新分頁開啟;對方沒有接受時回傳 false
+static bool sendToWindow(const std::vector<std::wstring>& files) {
+    HWND h = FindWindowW(L"PDFReaderMain", nullptr);
+    if (!h) return false;
+    std::wstring all;
+    for (auto& f : files) all += f + L"\n";
+    COPYDATASTRUCT c{kOpenMessage, (DWORD)(all.size() * sizeof(wchar_t)), (void*)all.data()};
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    AllowSetForegroundWindow(pid);
+    DWORD_PTR ok = 0;
+    return SendMessageTimeoutW(h, WM_COPYDATA, 0, (LPARAM)&c, SMTO_ABORTIFHUNG, 10000, &ok) && ok == TRUE;
+}
+
 static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE:
@@ -1368,10 +1684,17 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         TreeView_SetExtendedStyle(g.tree, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
         TreeView_SetBkColor(g.tree, kSideColor);
         styleTree();
+        g.tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0, h, nullptr, g.inst, nullptr);
         return 0;
     case WM_SIZE:
         if (w == SIZE_MINIMIZED) return 0;
         relayout();
+        if (g.doc) showActiveTab();
+        if (g.tip) {  // 提示範圍涵蓋整列分頁,內容依滑鼠位置決定
+            TOOLINFOW t{sizeof t, TTF_SUBCLASS, h, 1, {0, toolbarH(), LOWORD(l), toolbarH() + S(34)}, nullptr, LPSTR_TEXTCALLBACKW, 0, nullptr};
+            SendMessageW(g.tip, TTM_DELTOOLW, 0, (LPARAM)&t);
+            SendMessageW(g.tip, TTM_ADDTOOLW, 0, (LPARAM)&t);
+        }
         return 0;
     case WM_DPICHANGED: {
         setDpi(HIWORD(w));
@@ -1386,12 +1709,18 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_ERASEBKGND:
         if (int side = sidebarW()) {
-            RECT strip{side - splitterW(), toolbarH(), side, 32767};
+            RECT strip{side - splitterW(), headerH(), side, 32767};
             fill((HDC)w, strip, RGB(210, 212, 217));
         }
         return 1;
     case WM_NOTIFY: {
         auto* n = (NMHDR*)l;
+        if (n->hwndFrom == g.tip && n->code == TTN_GETDISPINFOW) {
+            static std::wstring text;
+            text = g.tabHover < 0 || !tabsH() || GetCapture() == h ? L"" : g.tabHover == (int)g.tabs.size() ? L"開啟檔案" : tabAt(g.tabHover).name;
+            ((NMTTDISPINFOW*)l)->lpszText = (LPWSTR)text.c_str();
+            return 0;
+        }
         if (n->hwndFrom != g.tree || !g.doc) break;
         if (n->code == NM_CUSTOMDRAW) {
             auto* cd = (NMTVCUSTOMDRAW*)l;
@@ -1435,7 +1764,7 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         POINT p;
         GetCursorPos(&p);
         ScreenToClient(h, &p);
-        if ((HWND)w == h && LOWORD(l) == HTCLIENT && p.y >= toolbarH()) {
+        if ((HWND)w == h && LOWORD(l) == HTCLIENT && p.y >= headerH()) {
             SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
             return TRUE;
         }
@@ -1443,12 +1772,13 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_CAPTURECHANGED:
         g.resizing = false;
+        g.tabPressed = -1;
         return 0;
     case WM_PAINT: {
         RECT r;
         GetClientRect(h, &r);
-        r.bottom = toolbarH();
-        buffered(h, r, paintToolbar);
+        r.bottom = headerH();
+        buffered(h, r, paintHeader);
         return 0;
     }
     case WM_MOUSEMOVE: {
@@ -1457,7 +1787,15 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             layoutChildren();
             return 0;
         }
-        int b = buttonAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+        POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        if (g.tabPressed >= 0 && !g.closePressed) {  // 拖曳調整分頁順序
+            moveTab(max(0, min((int)(pt.x + g.tabScroll) / tabW(), (int)g.tabs.size() - 1)));
+            return 0;
+        }
+        bool close;
+        int tab = tabHit(pt, close);
+        hoverTab(tab, close);
+        int b = buttonAt(pt);
         if (b != g.hover) {
             g.hover = b;
             refreshToolbar();
@@ -1468,19 +1806,50 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_MOUSELEAVE:
         g.hover = 0;
+        g.tabHover = -1;
         refreshToolbar();
         return 0;
-    case WM_LBUTTONDOWN:
-        if (GET_Y_LPARAM(l) >= toolbarH()) {  // 拖曳側邊欄的分隔線
+    case WM_LBUTTONDOWN: {
+        if (GET_Y_LPARAM(l) >= headerH()) {  // 拖曳側邊欄的分隔線
             g.resizing = true;
             SetCapture(h);
             return 0;
         }
-        g.pressed = buttonAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)}); return 0;
+        bool close;
+        int tab = tabHit({GET_X_LPARAM(l), GET_Y_LPARAM(l)}, close);
+        if (tab == (int)g.tabs.size()) {
+            command(ID_OPEN);
+            return 0;
+        }
+        if (tab >= 0) {
+            SetFocus(h);
+            if (!close) activateTab(tab);
+            SetCapture(h);
+            g.tabPressed = tab;
+            g.closePressed = close;
+            return 0;
+        }
+        g.pressed = buttonAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+        return 0;
+    }
+    case WM_MBUTTONUP: {
+        bool close;
+        int tab = tabHit({GET_X_LPARAM(l), GET_Y_LPARAM(l)}, close);
+        if (tab >= 0 && tab < (int)g.tabs.size() && !GetCapture()) closeTab(tab);
+        return 0;
+    }
     case WM_LBUTTONUP: {
         if (g.resizing) {
             ReleaseCapture();
             relayout();
+            return 0;
+        }
+        if (g.tabPressed >= 0) {
+            int was = g.tabPressed;
+            bool close, wasClose = g.closePressed;
+            ReleaseCapture();
+            int tab = tabHit({GET_X_LPARAM(l), GET_Y_LPARAM(l)}, close);
+            if (wasClose && close && tab == was) closeTab(tab);
             return 0;
         }
         int b = buttonAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)}), was = g.pressed;
@@ -1489,27 +1858,49 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_KEYDOWN:
-        if (!g.drag && onKey(w)) return 0;
+        if (!g.drag && g.tabPressed < 0 && onKey(w)) return 0;
         break;
     case WM_MOUSEWHEEL:
-    case WM_MOUSEHWHEEL: return SendMessageW(g.view, m, w, l);
-    case WM_DROPFILES: {
-        wchar_t f[32768];
-        UINT n = DragQueryFileW((HDROP)w, 0, f, 32768);
-        DragFinish((HDROP)w);
-        SetForegroundWindow(h);
-        if (n && confirmDiscard()) openPath(f, baseName(f), false);
+    case WM_MOUSEHWHEEL: {
+        POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        ScreenToClient(h, &p);
+        if (p.y < toolbarH() || p.y >= headerH()) return SendMessageW(g.view, m, w, l);
+        scrollTabs(g.tabScroll + MulDiv(m == WM_MOUSEWHEEL ? -GET_WHEEL_DELTA_WPARAM(w) : GET_WHEEL_DELTA_WPARAM(w), S(90), WHEEL_DELTA));
+        refreshToolbar();
         return 0;
     }
-    case WM_CLOSE:
-        if (confirmDiscard()) DestroyWindow(h);
+    case WM_DROPFILES: {
+        wchar_t f[32768];
+        for (UINT i = 0, n = DragQueryFileW((HDROP)w, 0xFFFFFFFF, nullptr, 0); i < n; i++)
+            if (DragQueryFileW((HDROP)w, i, f, 32768)) g.incoming.push_back(f);
+        DragFinish((HDROP)w);
+        SetForegroundWindow(h);
+        openIncoming();
         return 0;
-    case WM_QUERYENDSESSION: return confirmDiscard();
+    }
+    case WM_COPYDATA: {  // 另一個程序要求在這個視窗開啟檔案
+        auto* c = (COPYDATASTRUCT*)l;
+        if (c->dwData != kOpenMessage || !c->cbData || c->cbData % sizeof(wchar_t)) return FALSE;
+        std::wstring all((const wchar_t*)c->lpData, c->cbData / sizeof(wchar_t));
+        for (auto& f : splitLines(all)) g.incoming.push_back(f);
+        if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+        SetForegroundWindow(GetLastActivePopup(h));  // 有對話框時焦點要留在對話框
+        SetTimer(h, 2, USER_TIMER_MINIMUM, nullptr);  // 先回覆對方,再開啟
+        return TRUE;
+    }
+    case WM_TIMER:
+        if (w == 2) openIncoming();
+        return 0;
+    case WM_CLOSE:
+        if (confirmAll()) DestroyWindow(h);
+        return 0;
+    case WM_QUERYENDSESSION: return confirmAll();
     case WM_ENDSESSION:
         if (w) savePosition();  // 關機或登出時不會收到 WM_DESTROY
         return 0;
     case WM_DESTROY:
         savePosition();
+        g.tabs.clear();
         g.doc.reset();  // 需在 PDFium 結束前釋放
         PostQuitMessage(0);
         return 0;
@@ -1518,6 +1909,17 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    std::vector<std::wstring> files;
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        for (int i = 1; i < argc; i++) files.push_back(fullPath(argv[i]));  // 相對路徑對另一個程序沒有意義
+        LocalFree(argv);
+    }
+    // 在檔案總管一次開啟多個檔案時會同時啟動多個程序,依序處理才會集中到同一個視窗
+    HANDLE turn = CreateMutexW(nullptr, FALSE, L"Local\\PDFReader.Start");
+    if (turn) WaitForSingleObject(turn, 15000);
+    if (!files.empty() && sendToWindow(files)) return 0;
+
     g.inst = inst;
     INITCOMMONCONTROLSEX ic{sizeof ic, ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&ic);
@@ -1558,23 +1960,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
                              MulDiv(980, dpi, 96), MulDiv(860, dpi, 96), nullptr, nullptr, inst, nullptr);
     ShowWindow(h, show);
 
-    int argc = 0;
-    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-        if (argc > 1) {
-            wchar_t full[32768];  // 相對路徑轉為完整路徑,之後改變工作目錄也能找到檔案
-            DWORD n = GetFullPathNameW(argv[1], 32768, full, nullptr);
-            std::wstring f = n && n < 32768 ? full : argv[1];
-            openPath(f, baseName(f), false);
-        }
-        LocalFree(argv);
+    if (turn) {
+        ReleaseMutex(turn);
+        CloseHandle(turn);
     }
     cleanUpdateFiles();
-    wchar_t reopen[4096];
-    sz = sizeof reopen;
-    if (RegGetValueW(HKEY_CURRENT_USER, key, L"Reopen", RRF_RT_REG_SZ, nullptr, reopen, &sz) == ERROR_SUCCESS) {
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, key, L"Reopen");
-        if (!g.doc) openPath(reopen, baseName(reopen), false);
+    sz = 0;
+    if (files.empty() && RegGetValueW(HKEY_CURRENT_USER, key, L"Reopen", RRF_RT_REG_SZ, nullptr, nullptr, &sz) == ERROR_SUCCESS) {
+        std::wstring list(sz / sizeof(wchar_t) + 1, L'\0');
+        if (RegGetValueW(HKEY_CURRENT_USER, key, L"Reopen", RRF_RT_REG_SZ, nullptr, &list[0], &sz) == ERROR_SUCCESS) files = splitLines(list.c_str());
     }
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, key, L"Reopen");
+    openFiles(files);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

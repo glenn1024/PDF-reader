@@ -71,7 +71,7 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
       - name: Query and verify the latest release
         run: ./tests/build/net_test.exe
-      - name: Sidebar hover
+      - name: Sidebar and tabs
         working-directory: tests/build
         run: ../tests/ui_test.ps1 "$PWD/PDFReader.exe" "$PWD/copy.pdf"
       - name: Install, open a PDF, update, uninstall
