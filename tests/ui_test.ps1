@@ -35,25 +35,25 @@ function Ink($b, $row) {  # 該列標題範圍內的深色像素數
     for ($x = [int](40 * $k); $x -lt 200 * $k; $x++) { if ($b.GetPixel($x, $y).GetBrightness() -lt 0.6) { $n++ } } }
   $n
 }
-function Move($x, $y) { [void][U]::SetCursorPos($o.X + $x * $k, $o.Y + $y * $k); [U]::mouse_event(1, 1, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 300 }
-function Click { [U]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); [U]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 400 }
-function Key($vk, [switch]$Ctrl) {
+function Point($x, $y) { [void][U]::SetCursorPos($o.X + $x * $k, $o.Y + $y * $k); [U]::mouse_event(1, 1, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 300 }
+function Press { [U]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); [U]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 400 }
+function Tap($vk, [switch]$Ctrl) {
   if ($Ctrl) { [U]::keybd_event(0x11, 0, 0, [IntPtr]::Zero) }
   [U]::keybd_event($vk, 0, 0, [IntPtr]::Zero); [U]::keybd_event($vk, 0, 2, [IntPtr]::Zero)
   if ($Ctrl) { [U]::keybd_event(0x11, 0, 2, [IntPtr]::Zero) }
   Start-Sleep -Milliseconds 400
 }
-Move 600 400; Click
+Point 600 400; Press
 # 兩個書籤:第 1 頁與最後一頁
-Key 0x42 -Ctrl; Key 0x23; Key 0x42 -Ctrl
+Tap 0x42 -Ctrl; Tap 0x23; Tap 0x42 -Ctrl
 $bad = @()
 foreach ($pass in 'fresh', 'clicked') {
-  if ($pass -eq 'clicked') { Move 90 114; Click; }
-  Move 600 500; Start-Sleep 1
+  if ($pass -eq 'clicked') { Point 90 114; Press; }
+  Point 600 500; Start-Sleep 1
   $plain = Shot "$pass-plain"
   foreach ($row in 0..3) {
     $before = Ink $plain $row
-    Move 90 (44 + 28 * $row + 14)
+    Point 90 (44 + 28 * $row + 14)
     $a = Ink (Shot "$pass-$row-hover") $row
     Start-Sleep -Milliseconds 1200; $c = Ink (Shot "$pass-$row-later") $row
     Write-Host "$pass row ${row}: ink $before, hover $a, later $c"
