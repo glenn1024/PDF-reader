@@ -75,7 +75,7 @@ Write-Host "tabs: '$first' -> '$next'"
 if ($first -notmatch '^(second|third)\.pdf' -or $next -notlike '*copy.pdf*') { $bad += 'tabs' }
 # 左右鍵:畫面內容要跟著換頁,再回到原處
 function Page { $b = Shot page 900 700; $m = New-Object IO.MemoryStream; $b.Save($m, 'Png'); [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($m.ToArray())) }
-Tap 0x24; Point 600 650; Start-Sleep 1; $p1 = Page
+Point 600 650; Press; Tap 0x24; Start-Sleep 1; $p1 = Page  # 先點頁面,Home 才不會被側邊欄收走
 Tap 0x27; Start-Sleep 1; $p2 = Page
 Tap 0x25; Start-Sleep 1; $p3 = Page
 Write-Host "tabs: arrow keys changed=$($p1 -ne $p2) returned=$($p1 -eq $p3)"
