@@ -1,5 +1,5 @@
 ﻿# 在真正的 Windows 上檢查畫面:滑鼠移到側邊欄項目上時,文字不能消失;再開啟的檔案要成為同一視窗的分頁;
-# 左右鍵可換頁;起始畫面的最近檔案可以點開。
+# 左右鍵可換頁;起始畫面的最近檔案可以點開;可還原上次的分頁。
 param([string]$Exe, [string]$Pdf)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -92,7 +92,18 @@ $vh = $c.B / $k - 44
 Point ($c.R / $k / 2) (44 + [Math]::Max(100, ($vh - 46 * $rows) / 2) + 23); Press; Start-Sleep 1
 $app.Refresh(); Write-Host "tabs: start page opened '$($app.MainWindowTitle)' ($rows recent files)"
 if ($app.MainWindowTitle -notlike '*.pdf*') { $bad += 'recent' }
+[void]$app.CloseMainWindow(); [void]$app.WaitForExit(5000)
+# 繼續上次的內容:關閉時記下分頁,下次不帶檔案啟動時還原
+Set-ItemProperty HKCU:\Software\PDFReader Resume 1 -Type DWord
+$dir2 = "$dir/second.pdf"
+$app = Start-Process $Exe "`"$Pdf`" `"$dir2`"" -PassThru
+Start-Sleep 4; [void]$app.CloseMainWindow(); [void]$app.WaitForExit(5000)
+$app = Start-Process $Exe -PassThru
+Start-Sleep 4; $app.Refresh(); $n = @((Get-ItemProperty HKCU:\Software\PDFReader).Session.Trim().Split("`n")).Count
+Write-Host "tabs: resumed '$($app.MainWindowTitle)' ($n entries)"
+if ($app.MainWindowTitle -notlike 'second.pdf*' -or $n -ne 3) { $bad += 'resume' }
 Stop-Process $app
+Remove-ItemProperty HKCU:\Software\PDFReader Resume, Session
 Write-Host "IMG start.png $([Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/start.png")))"
 Write-Host "IMG tabs.png $([Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/tabs.png")))"
 if ($bad) {
