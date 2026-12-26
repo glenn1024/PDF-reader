@@ -29,7 +29,7 @@ constexpr int kColorCount = 5;
 
 enum Cmd {
     ID_OPEN = 1, ID_DRIVE, ID_SAVE, ID_SAVEAS, ID_ZOOMOUT, ID_ZOOMTEXT, ID_ZOOMIN, ID_FIT, ID_PAGE, ID_HIGHLIGHT,
-    ID_COPY, ID_UNDO, ID_REDO, ID_REMOVE, ID_ESCAPE, ID_SIDEBAR, ID_BOOKMARK, ID_UPDATE,
+    ID_COPY, ID_UNDO, ID_REDO, ID_REMOVE, ID_ESCAPE, ID_SIDEBAR, ID_BOOKMARK, ID_UPDATE, ID_RECENT,
     ID_COLOR = 100
 };
 
@@ -61,6 +61,11 @@ struct Tab {
     bool marksOpen = true, outlineOpen = true;
 };
 
+struct Recent {
+    std::wstring path, name;  // 雲端檔案的 path 為空
+    std::string driveId;
+};
+
 static struct App : Tab {
     HINSTANCE inst;
     HWND main, view, tree;
@@ -73,6 +78,9 @@ static struct App : Tab {
     bool closeHover = false, closePressed = false;
     HWND tip = nullptr;
     std::vector<std::wstring> incoming;  // 其他程序傳來、等待開啟的檔案
+
+    std::vector<Recent> recent;  // 最近開啟的在最前面
+    int recentHover = -1, recentPressed = -1;
 
     int contentW = 0, contentH = 0;
     std::vector<int> top;
@@ -369,17 +377,69 @@ static void fill(HDC dc, const RECT& r, COLORREF c) {
     FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
 }
 
+// ---- 起始畫面:最近開啟的檔案 ----
+
+static std::wstring recentPlace(const Recent& r) {  // 所在資料夾
+    if (r.path.empty()) return L"Google 雲端硬碟";
+    size_t i = r.path.find_last_of(L'\\');
+    return i == std::wstring::npos ? L"" : r.path.substr(0, i <= 2 ? i + 1 : i);
+}
+
+static int recentRows() {  // 起始畫面放得下的列數
+    return max(0, min(min(8, (int)g.recent.size()), ((int)viewSize().cy - S(130)) / S(46)));
+}
+static RECT recentRect(int i) {
+    SIZE v = viewSize();
+    int n = recentRows(), w = max(S(100), min(S(560), (int)v.cx - S(40)));
+    int x = ((int)v.cx - w) / 2, y = max(S(100), ((int)v.cy - n * S(46)) / 2) + i * S(46);
+    return {x, y, x + w, y + S(46)};
+}
+static int recentAt(POINT p) {
+    for (int i = 0; !g.doc && i < recentRows(); i++) {
+        RECT r = recentRect(i);
+        if (PtInRect(&r, p)) return i;
+    }
+    return -1;
+}
+
+static void paintStart(HDC dc) {
+    SIZE v = viewSize();
+    SetBkMode(dc, TRANSPARENT);
+    SelectObject(dc, g.font);
+    SetTextColor(dc, RGB(105, 110, 120));
+    const wchar_t* hint = L"將 PDF 拖曳到這裡,或按 Ctrl+O 開啟檔案";
+    int n = recentRows();
+    if (!n) {
+        RECT t{0, v.cy / 2 - S(30), v.cx, v.cy};
+        DrawTextW(dc, hint, -1, &t, DT_CENTER | DT_TOP | DT_NOPREFIX);
+        return;
+    }
+    RECT first = recentRect(0), last = recentRect(n - 1);
+    RECT t{0, first.top - S(80), v.cx, first.top - S(50)};
+    DrawTextW(dc, hint, -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT head{first.left + S(14), first.top - S(32), first.right, first.top - S(4)};
+    SelectObject(dc, g.bold);
+    DrawTextW(dc, L"最近開啟", -1, &head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    fill(dc, {first.left, first.top, last.right, last.bottom}, RGB(250, 250, 251));
+    for (int i = 0; i < n; i++) {
+        RECT r = recentRect(i);
+        if (i == g.recentHover) fill(dc, r, RGB(222, 233, 252));
+        if (i) fill(dc, {r.left + S(14), r.top, r.right - S(14), r.top + 1}, RGB(228, 230, 235));
+        RECT a{r.left + S(14), r.top + S(5), r.right - S(14), r.top + S(24)}, b{a.left, a.bottom, a.right, r.bottom - S(4)};
+        SelectObject(dc, g.font);
+        SetTextColor(dc, RGB(35, 38, 45));
+        DrawTextW(dc, g.recent[i].name.c_str(), -1, &a, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SetTextColor(dc, RGB(140, 145, 155));
+        DrawTextW(dc, recentPlace(g.recent[i]).c_str(), -1, &b, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS);
+    }
+}
+
 static void paintView(HDC dc) {
     SIZE v = viewSize();
     RECT all{0, 0, v.cx, v.cy};
     fill(dc, all, RGB(225, 227, 231));
     if (!g.doc) {
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(105, 110, 120));
-        SelectObject(dc, g.font);
-        RECT t = all;
-        t.top = v.cy / 2 - S(30);
-        DrawTextW(dc, L"將 PDF 拖曳到這裡,或按 Ctrl+O 開啟檔案", -1, &t, DT_CENTER | DT_TOP | DT_NOPREFIX);
+        paintStart(dc);
         return;
     }
     HDC mem = CreateCompatibleDC(dc);
@@ -547,6 +607,59 @@ static void reportSave(PdfDoc::SaveResult r) {
 
 static int findTab(const std::wstring& path);
 
+// ---- 最近開啟的紀錄 ----
+
+static const wchar_t* kKey = L"Software\\PDFReader";
+constexpr size_t kMaxRecent = 15;
+
+static bool samePath(const std::wstring& a, const std::wstring& b) {
+    return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+static std::vector<std::wstring> splitLines(const std::wstring& s) {
+    std::vector<std::wstring> v;
+    for (size_t i = 0, e; i < s.size(); i = e + 1) {
+        e = min(s.find(L'\n', i), s.size());
+        if (e > i) v.push_back(s.substr(i, e - i));
+    }
+    return v;
+}
+static std::vector<std::wstring> loadLines(const wchar_t* value) {
+    DWORD sz = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kKey, value, RRF_RT_REG_SZ, nullptr, nullptr, &sz)) return {};
+    std::wstring s(sz / sizeof(wchar_t) + 1, L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, kKey, value, RRF_RT_REG_SZ, nullptr, &s[0], &sz)) return {};
+    return splitLines(s.c_str());
+}
+
+// 每行一個檔案:本機為完整路徑,雲端為「drive:識別碼|檔名」
+static void loadRecent() {
+    g.recent.clear();
+    for (auto& l : loadLines(L"Recent")) {
+        size_t bar = l.find(L'|');
+        if (l.compare(0, 6, L"drive:")) g.recent.push_back({l, baseName(l), {}});
+        else if (bar != std::wstring::npos) g.recent.push_back({L"", l.substr(bar + 1), narrow(l.substr(6, bar - 6))});
+    }
+}
+
+// 移除 r,再視需要放到最前面。先重新讀取,才不會蓋掉其他視窗的紀錄。
+static void updateRecent(const Recent& r, bool add) {
+    loadRecent();
+    auto same = [&](const Recent& o) { return r.path.empty() ? o.driveId == r.driveId : samePath(o.path, r.path); };
+    g.recent.erase(std::remove_if(g.recent.begin(), g.recent.end(), same), g.recent.end());
+    if (add) g.recent.insert(g.recent.begin(), r);
+    if (g.recent.size() > kMaxRecent) g.recent.resize(kMaxRecent);
+    std::wstring all;
+    for (auto& o : g.recent) {
+        std::wstring name = o.name;
+        std::replace(name.begin(), name.end(), L'\n', L' ');
+        all += (o.path.empty() ? L"drive:" + widen(o.driveId) + L"|" + name : o.path) + L"\n";
+    }
+    RegSetKeyValueW(HKEY_CURRENT_USER, kKey, L"Recent", REG_SZ, all.c_str(), (DWORD)(all.size() + 1) * sizeof(wchar_t));
+    InvalidateRect(g.view, nullptr, FALSE);
+}
+static void rememberFile() { updateRecent({g.path, g.name, g.path.empty() ? g.drive.id : ""}, true); }
+
 static bool saveTo(const std::wstring& target) {
     int other = findTab(target);
     if (other >= 0 && other != g.active) {
@@ -558,6 +671,7 @@ static bool saveTo(const std::wstring& target) {
     if (r == PdfDoc::SaveResult::Ok) {
         g.path = target;
         g.name = baseName(target);
+        rememberFile();
     }
     afterReload();
     reportSave(r);
@@ -1064,9 +1178,6 @@ static bool confirmAll() {  // 逐一詢問有未儲存變更的分頁
     return true;
 }
 
-static bool samePath(const std::wstring& a, const std::wstring& b) {
-    return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
-}
 static int findTab(const std::wstring& path) {
     for (int i = 0; i < (int)g.tabs.size(); i++)
         if (!path.empty() && samePath(tabAt(i).path, path)) return i;
@@ -1077,6 +1188,7 @@ static int findTab(const std::wstring& path) {
 static bool openPath(const std::wstring& file, const std::wstring& name, bool temporary, const DriveFile& drive = {}) {
     if (int i = temporary ? -1 : findTab(file); i >= 0) {
         activateTab(i);
+        rememberFile();
         return true;
     }
     auto doc = std::make_unique<PdfDoc>();
@@ -1106,6 +1218,7 @@ static bool openPath(const std::wstring& file, const std::wstring& name, bool te
     g.zoom = min(fitZoom(), 1.5);
     showTab();
     restorePosition();
+    rememberFile();
     return true;
 }
 
@@ -1196,6 +1309,16 @@ static void updateApp() {
     else MessageBoxW(g.main, L"無法啟動安裝程式。", kTitle, MB_ICONERROR);
 }
 
+static bool showDriveTab(const std::string& id) {
+    for (int i = 0; i < (int)g.tabs.size(); i++)
+        if (tabAt(i).path.empty() && tabAt(i).drive.id == id) {
+            activateTab(i);
+            rememberFile();
+            return true;
+        }
+    return false;
+}
+
 static void openFromDrive() {
     bool setup = GetKeyState(VK_SHIFT) < 0;  // 按住 Shift:重新設定 OAuth 用戶端
     if (!setup && !driveLoggedIn()) {
@@ -1208,13 +1331,55 @@ static void openFromDrive() {
     }
     DriveFile f;
     if (!pickDriveFile(g.main, f)) return;
-    for (int i = 0; i < (int)g.tabs.size(); i++)
-        if (tabAt(i).path.empty() && tabAt(i).drive.id == f.id) {  // 已經開啟
-            DeleteFileW(f.tempPath.c_str());
-            activateTab(i);
-            return;
-        }
-    openPath(f.tempPath, f.name, true, f);
+    if (showDriveTab(f.id)) DeleteFileW(f.tempPath.c_str());  // 已經開啟
+    else openPath(f.tempPath, f.name, true, f);
+}
+
+static void openRecent(Recent r) {
+    if (r.path.empty()) {
+        if (showDriveTab(r.driveId)) return;
+        DriveFile f;
+        f.id = r.driveId;
+        f.name = r.name;
+        if (downloadDriveFile(g.main, f)) openPath(f.tempPath, f.name, true, f);
+        return;
+    }
+    if (findTab(r.path) < 0 && GetFileAttributesW(r.path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (MessageBoxW(g.main, (L"找不到檔案,可能已經移動、改名或刪除,或所在的磁碟機尚未連接:\n" + r.path + L"\n\n要從最近開啟的紀錄中移除嗎?").c_str(),
+                        kTitle, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES)
+            updateRecent(r, false);
+        return;
+    }
+    openPath(r.path, r.name, false);
+}
+
+static std::wstring shorten(const std::wstring& s, size_t n) {  // 省略中間,並避免 & 被當成選單快速鍵
+    std::wstring t = s.size() <= n ? s : s.substr(0, n / 2) + L"…" + s.substr(s.size() - n / 2), out;
+    for (auto c : t) out += c == L'&' ? L"&&" : std::wstring(1, c);
+    return out;
+}
+
+static void recentMenu() {
+    loadRecent();
+    HMENU m = CreatePopupMenu();
+    for (size_t i = 0; i < g.recent.size(); i++)
+        AppendMenuW(m, MF_STRING, i + 1, (shorten(g.recent[i].name, 50) + L"\t" + shorten(recentPlace(g.recent[i]), 40)).c_str());
+    if (g.recent.empty()) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"沒有最近開啟的檔案");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g.recent.empty() ? MF_GRAYED : 0), 100, L"清除紀錄");
+    POINT p{};
+    for (auto& b : g.buttons)
+        if (b.id == ID_RECENT) p = {b.rc.left, b.rc.bottom};
+    ClientToScreen(g.main, &p);
+    int id = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, g.main, nullptr);
+    DestroyMenu(m);
+    if (id == 100) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kKey, L"Recent");
+        g.recent.clear();
+        InvalidateRect(g.view, nullptr, FALSE);
+    } else if (id > 0 && id <= (int)g.recent.size()) {
+        openRecent(g.recent[id - 1]);
+    }
 }
 
 // ---- 命令 ----
@@ -1235,6 +1400,7 @@ static void command(int id) {
     switch (id) {
     case ID_OPEN: openDialog(); break;
     case ID_DRIVE: openFromDrive(); break;
+    case ID_RECENT: recentMenu(); break;
     case ID_SAVE: save(); break;
     case ID_SAVEAS: saveAs(); break;
     case ID_ZOOMOUT: zoomStep(-1, viewCenter()); break;
@@ -1279,7 +1445,7 @@ static void layoutToolbar() {
 }
 
 static bool enabled(int id) {
-    if (id == ID_OPEN || id == ID_DRIVE || id == ID_UPDATE) return true;
+    if (id == ID_OPEN || id == ID_RECENT || id == ID_DRIVE || id == ID_UPDATE) return true;
     if (id == ID_SAVE) return g.doc && g.doc->dirty();
     return g.doc != nullptr;
 }
@@ -1514,6 +1680,7 @@ static LRESULT CALLBACK viewProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_LBUTTONDOWN: {
         SetFocus(g.main);
+        g.recentPressed = recentAt(pt);
         if (!g.doc) return 0;
         POINT dev;
         int p = locate(pt, dev, true);
@@ -1547,6 +1714,18 @@ static LRESULT CALLBACK viewProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_MOUSEMOVE:
         if (g.drag) dragTo(pt);
+        if (!g.doc) {
+            if (int i = recentAt(pt); i != g.recentHover) {
+                g.recentHover = i;
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0};
+            TrackMouseEvent(&t);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        g.recentHover = -1;
+        if (!g.doc) InvalidateRect(h, nullptr, FALSE);
         return 0;
     case WM_TIMER: {  // 拖曳到視窗外時自動捲動
         if (!g.drag) return 0;
@@ -1561,6 +1740,11 @@ static LRESULT CALLBACK viewProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_LBUTTONUP:
+        if (int i = recentAt(pt); i >= 0 && i == g.recentPressed) {
+            g.recentPressed = -1;
+            openRecent(g.recent[i]);
+            return 0;
+        }
         if (g.drag) {
             dragTo(pt);
             auto mode = g.drag;
@@ -1577,6 +1761,14 @@ static LRESULT CALLBACK viewProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_RBUTTONUP:
         if (g.doc && !g.drag) contextMenu(pt);
+        if (int i = recentAt(pt); i >= 0) {
+            Recent r = g.recent[i];
+            HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, 1, L"從紀錄中移除");
+            ClientToScreen(h, &pt);
+            if (TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.main, nullptr) == 1) updateRecent(r, false);
+            DestroyMenu(menu);
+        }
         return 0;
     case WM_SETCURSOR:
         if (LOWORD(l) == HTCLIENT) {
@@ -1592,7 +1784,13 @@ static LRESULT CALLBACK viewProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     beam = g.doc->overText(p, x, y);
                 }
             }
-            SetCursor(LoadCursorW(nullptr, beam ? IDC_IBEAM : IDC_ARROW));
+            bool hand = false;
+            if (!g.doc) {
+                GetCursorPos(&pt);
+                ScreenToClient(h, &pt);
+                hand = recentAt(pt) >= 0;
+            }
+            SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : beam ? IDC_IBEAM : IDC_ARROW));
             return TRUE;
         }
         break;
@@ -1609,6 +1807,7 @@ static bool onKey(WPARAM k) {
         switch (k) {
         case 'O': command(ID_OPEN); return true;
         case 'D': command(ID_DRIVE); return true;
+        case 'R': command(ID_RECENT); return true;
         case 'S': command(shift ? ID_SAVEAS : ID_SAVE); return true;
         case 'C': command(ID_COPY); return true;
         case 'Z': command(shift ? ID_REDO : ID_UNDO); return true;
@@ -1660,15 +1859,6 @@ static void setDpi(int dpi) {
 }
 
 constexpr ULONG_PTR kOpenMessage = 0x50444631;
-
-static std::vector<std::wstring> splitLines(const std::wstring& s) {
-    std::vector<std::wstring> v;
-    for (size_t i = 0, e; i < s.size(); i = e + 1) {
-        e = min(s.find(L'\n', i), s.size());
-        if (e > i) v.push_back(s.substr(i, e - i));
-    }
-    return v;
-}
 
 // 已有視窗時請它以新分頁開啟;對方沒有接受時回傳 false
 static bool sendToWindow(const std::vector<std::wstring>& files) {
@@ -1942,7 +2132,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     Gdiplus::GdiplusStartup(&gt, &gi, nullptr);
     FPDF_InitLibrary();
 
-    g.buttons = {{ID_SIDEBAR, L"目錄", 48, {}}, {ID_OPEN, L"開啟", 48, {}}, {ID_DRIVE, L"Google 雲端", 90, {}}, {ID_SAVE, L"儲存", 48, {}},
+    g.buttons = {{ID_SIDEBAR, L"目錄", 48, {}}, {ID_OPEN, L"開啟", 48, {}}, {ID_RECENT, L"最近", 48, {}}, {ID_DRIVE, L"Google 雲端", 90, {}}, {ID_SAVE, L"儲存", 48, {}},
                  {0, L"", 8, {}}, {ID_ZOOMOUT, L"−", 28, {}}, {ID_ZOOMTEXT, L"", 52, {}}, {ID_ZOOMIN, L"+", 28, {}},
                  {ID_FIT, L"符合寬度", 72, {}}, {ID_PAGE, L"", 80, {}}, {0, L"", 8, {}}, {ID_BOOKMARK, L"書籤", 48, {}},
                  {ID_HIGHLIGHT, L"螢光筆", 60, {}}};
@@ -1968,6 +2158,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     DWORD side = 0, sz = sizeof side;
     RegGetValueW(HKEY_CURRENT_USER, key, L"Sidebar", RRF_RT_REG_DWORD, nullptr, &side, &sz);
     g.sidebar = side != 0;
+    loadRecent();
 
     int dpi = GetDpiForSystem();
     HWND h = CreateWindowExW(0, L"PDFReaderMain", kTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -1979,11 +2170,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         CloseHandle(turn);
     }
     cleanUpdateFiles();
-    sz = 0;
-    if (files.empty() && RegGetValueW(HKEY_CURRENT_USER, key, L"Reopen", RRF_RT_REG_SZ, nullptr, nullptr, &sz) == ERROR_SUCCESS) {
-        std::wstring list(sz / sizeof(wchar_t) + 1, L'\0');
-        if (RegGetValueW(HKEY_CURRENT_USER, key, L"Reopen", RRF_RT_REG_SZ, nullptr, &list[0], &sz) == ERROR_SUCCESS) files = splitLines(list.c_str());
-    }
+    if (files.empty()) files = loadLines(L"Reopen");
     RegDeleteKeyValueW(HKEY_CURRENT_USER, key, L"Reopen");
     openFiles(files);
 

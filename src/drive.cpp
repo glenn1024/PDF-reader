@@ -586,14 +586,18 @@ INT_PTR CALLBACK pickerProc(HWND d, UINT m, WPARAM w, LPARAM l) {
     return FALSE;
 }
 
-struct Uploader {
+struct Uploader {  // path 為空時改為下載
     DriveFile* file;
     std::wstring path;
     Cancel cancel = std::make_shared<std::atomic<bool>>(false);
     unsigned totalKB = 0;
 
     void start(HWND d, bool force) {
-        SetDlgItemTextW(d, IDC_STATUS, needLogin() ? L"請在瀏覽器中完成登入…" : L"正在存回 Google 雲端硬碟…");
+        SetDlgItemTextW(d, IDC_STATUS, needLogin() ? L"請在瀏覽器中完成登入…" : path.empty() ? L"正在從 Google 雲端硬碟下載…" : L"正在存回 Google 雲端硬碟…");
+        if (path.empty()) {
+            launch(new Job{d, cancel, 1, Task::Download, g_session, file->id});
+            return;
+        }
         launch(new Job{d, cancel, 1, Task::Upload, g_session, file->id, path, file->md5, force});
     }
 };
@@ -612,6 +616,11 @@ INT_PTR CALLBACK uploadProc(HWND d, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_PROGRESS: {
         wchar_t b[64];
+        if (p->path.empty()) {
+            wsprintfW(b, L"下載中… %u.%u MB", (unsigned)(w / 1024), (unsigned)(w % 1024 * 10 / 1024));
+            SetDlgItemTextW(d, IDC_STATUS, b);
+            return TRUE;
+        }
         unsigned pct = p->totalKB ? (unsigned)((ULONGLONG)w * 100 / p->totalKB) : 100;
         wsprintfW(b, L"正在存回 Google 雲端硬碟… %u%%", std::min(pct, 100u));
         SetDlgItemTextW(d, IDC_STATUS, b);
@@ -620,6 +629,16 @@ INT_PTR CALLBACK uploadProc(HWND d, UINT m, WPARAM w, LPARAM l) {
     case WM_RESULT: {
         std::unique_ptr<Result> r((Result*)l);
         g_session = r->session;
+        if (p->path.empty()) {
+            if (r->ok) {
+                p->file->tempPath = r->tempPath;
+                p->file->md5 = r->md5;
+            } else {
+                MessageBoxW(d, r->error.c_str(), L"Google 雲端硬碟", MB_ICONWARNING);
+            }
+            EndDialog(d, r->ok);
+            return TRUE;
+        }
         if (r->conflict) {
             if (MessageBoxW(d, L"這個檔案在你開啟之後,雲端上的版本已被修改。\n\n要用目前的版本覆寫嗎?選「否」可改用 Ctrl+Shift+S 存在電腦。",
                             L"Google 雲端硬碟", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES)
@@ -673,17 +692,23 @@ std::wstring driveDesktopFolder() {
     return {};
 }
 
-bool pickDriveFile(HWND owner, DriveFile& out) {
+static bool prepare(HWND owner, bool setup) {  // 載入 OAuth 用戶端;沒有時請使用者設定
     static bool wsa = [] { WSADATA d; return WSAStartup(MAKEWORD(2, 2), &d) == 0; }();
     if (!wsa) return false;
-    HINSTANCE inst = GetModuleHandleW(nullptr);
     if (g_session.clientId.empty()) {
         g_session.clientId = loadSecret(L"ClientId");
         g_session.clientSecret = loadSecret(L"ClientSecret");
     }
-    if ((g_session.clientId.empty() || g_session.clientSecret.empty() || GetKeyState(VK_SHIFT) < 0) &&
-        DialogBoxParamW(inst, MAKEINTRESOURCEW(IDD_SETUP), owner, setupProc, 0) != 1)
-        return false;
+    return !(setup || g_session.clientId.empty() || g_session.clientSecret.empty()) ||
+           DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_SETUP), owner, setupProc, 0) == 1;
+}
+
+bool downloadDriveFile(HWND owner, DriveFile& file) {
+    return prepare(owner, false) && uploadDriveFile(owner, file, L"");
+}
+
+bool pickDriveFile(HWND owner, DriveFile& out) {
+    if (!prepare(owner, GetKeyState(VK_SHIFT) < 0)) return false;
     Picker p{&out};
-    return DialogBoxParamW(inst, MAKEINTRESOURCEW(IDD_DRIVE), owner, pickerProc, (LPARAM)&p) == 1;
+    return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_DRIVE), owner, pickerProc, (LPARAM)&p) == 1;
 }

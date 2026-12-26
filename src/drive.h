@@ -19,5 +19,8 @@ std::wstring driveDesktopFolder();
 // 顯示挑選視窗。使用者選好檔案且下載完成時回傳 true。
 bool pickDriveFile(HWND owner, DriveFile& out);
 
+// 依 file.id 重新下載(顯示進度),成功時填入 tempPath 與 md5。失敗時已向使用者說明原因。
+bool downloadDriveFile(HWND owner, DriveFile& file);
+
 // 以 path 的內容更新雲端上的同一個檔案(顯示進度)。失敗時已向使用者說明原因。
 bool uploadDriveFile(HWND owner, DriveFile& file, const std::wstring& path);

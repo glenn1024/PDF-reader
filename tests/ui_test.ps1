@@ -1,4 +1,5 @@
-﻿# 在真正的 Windows 上檢查畫面:滑鼠移到側邊欄項目上時,文字不能消失;再開啟的檔案要成為同一視窗的分頁。
+﻿# 在真正的 Windows 上檢查畫面:滑鼠移到側邊欄項目上時,文字不能消失;再開啟的檔案要成為同一視窗的分頁;
+# 左右鍵可換頁;起始畫面的最近檔案可以點開。
 param([string]$Exe, [string]$Pdf)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -6,9 +7,11 @@ Add-Type @'
 using System; using System.Runtime.InteropServices;
 public static class U {
   public struct P { public int X, Y; }
+  public struct Box { public int L, T, R, B; }
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref P p);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, ref Box r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern int GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, IntPtr e);
@@ -24,8 +27,8 @@ $h = $app.MainWindowHandle
 [void][U]::SetForegroundWindow($h)
 $k = [U]::GetDpiForWindow($h) / 96
 $o = New-Object U+P; [void][U]::ClientToScreen($h, [ref]$o)
-function Shot($name) {
-  $b = New-Object Drawing.Bitmap ([int](400 * $k)), ([int](300 * $k))
+function Shot($name, $w = 400, $ht = 300) {
+  $b = New-Object Drawing.Bitmap ([int]($w * $k)), ([int]($ht * $k))
   $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($o.X, $o.Y, 0, 0, $b.Size); $g.Dispose()
   $b.Save("$PWD/$name.png"); $b
 }
@@ -70,7 +73,27 @@ $null = Shot tabs
 Tap 0x09 -Ctrl; $app.Refresh(); $next = $app.MainWindowTitle   # 從最後一個分頁繞回第一個
 Write-Host "tabs: '$first' -> '$next'"
 if ($first -notmatch '^(second|third)\.pdf' -or $next -notlike '*copy.pdf*') { $bad += 'tabs' }
+# 左右鍵:畫面內容要跟著換頁,再回到原處
+function Page { $b = Shot page 900 700; $m = New-Object IO.MemoryStream; $b.Save($m, 'Png'); [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($m.ToArray())) }
+Tap 0x24; Point 600 650; Start-Sleep 1; $p1 = Page
+Tap 0x27; Start-Sleep 1; $p2 = Page
+Tap 0x25; Start-Sleep 1; $p3 = Page
+Write-Host "tabs: arrow keys changed=$($p1 -ne $p2) returned=$($p1 -eq $p3)"
+if ($p1 -eq $p2 -or $p1 -ne $p3) { $bad += 'arrows' }
+Stop-Process $app; $app.WaitForExit()
+# 起始畫面:點第一個最近開啟的檔案
+$app = Start-Process $Exe -PassThru
+foreach ($i in 1..20) { Start-Sleep 1; $app.Refresh(); if ($app.MainWindowHandle -ne 0) { break } }
+$h = $app.MainWindowHandle; [void][U]::SetForegroundWindow($h); $o = New-Object U+P; [void][U]::ClientToScreen($h, [ref]$o)
+Start-Sleep 1; $null = Shot start 960 800
+$c = New-Object U+Box; [void][U]::GetClientRect($h, [ref]$c)
+$rows = (Get-ItemProperty HKCU:\Software\PDFReader).Recent.Trim().Split("`n").Count
+$vh = $c.B / $k - 44
+Point ($c.R / $k / 2) (44 + [Math]::Max(100, ($vh - 46 * $rows) / 2) + 23); Press; Start-Sleep 1
+$app.Refresh(); Write-Host "tabs: start page opened '$($app.MainWindowTitle)' ($rows recent files)"
+if ($app.MainWindowTitle -notlike '*.pdf*') { $bad += 'recent' }
 Stop-Process $app
+Write-Host "IMG start.png $([Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/start.png")))"
 Write-Host "IMG tabs.png $([Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/tabs.png")))"
 if ($bad) {
   foreach ($f in Get-ChildItem *-plain.png, *-hover.png, *-later.png) { Write-Host "IMG $($f.Name) $([Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)))" }
